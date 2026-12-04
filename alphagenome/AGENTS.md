@@ -15,7 +15,10 @@ User documentation: [README.md](README.md). The repository rules in [../AGENTS.m
 - **ChromBPNet** (2026-12-04): `deploy/chrombpnet_worker.py` in AlphaGenome's folder (unit `alphagenome-chrombpnet`,
   official TensorFlow ChromBPNet in `~/miniconda3/envs/chrombpnet`, not the `chrombpnet_torch` port while it is in development: the user's word),
   started and stopped with the Atlas; `remote.sh` counts it among AlphaGenome's own services (its polls of the proxy
-  are not a user). Its background peak references pause while AlphaGenome's worker on that GPU is busy.
+  are not a user). Its background peak references pause while AlphaGenome's worker on that GPU is busy, and wait
+  while a batch run holds a cell lock: the user had all full references computed by two transient units on FREYA,
+  `chrombpnet-references-0` / `-1` (one per GPU, started 2026-12-04 with AlphaGenome stopped, about 29 hours; see
+  AlphaGenome's `deploy/README.md`).
   The user allowed logging in to FREYA from THOR with the account's own SSH key to set it up and test it.
 - **The GPUs belong to people's work**: never stop AlphaGenome while batch jobs or other programs use it (that is what
   `stop` refuses; `stop-force` is for administrators on the page), and never stop it if it was started by hand on the
