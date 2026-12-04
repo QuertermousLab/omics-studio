@@ -179,8 +179,9 @@ clinical use.
   biosample and tracks on the left, then **Run prediction**. For a variant, fill in position / REF / ALT, or resolve
   an rsID, and switch the view between REF, ALT and Δ at the top right. **AlphaGenome** at its top left goes back to the
   start / stop page, **Omics Studio** to the home page.
-- **ChromBPNet** in the Atlas: switch on **CHROMBPNET · ATAC** below *Variant effect*, choose **WashU**, **IGVF13** or
-  **CZI** and up to 8 cell types, then **Score variant** (or run the AlphaGenome variant prediction: ChromBPNet scores it
+- **ChromBPNet** in the Atlas: switch on **CHROMBPNET · ATAC** below *Variant effect*, tick up to 8 cell types from
+  **WashU**, **IGVF13** and **CZI** (the buttons switch the list; choices in every group are kept and shown below it),
+  then **Score variant** (or run the AlphaGenome variant prediction: ChromBPNet scores it
   too). Each cell type's score is the mean of its 5 folds, as the lab's ChromBPNet variant scoring computes it: log₂
   fold change ALT / REF, JSD, active allele quantile (AAQ), IPS, in a peak, and **HIT** when |log₂FC| ≥ 0.25,
   AAQ ≥ 0.05 and the variant lies in a peak (or increases accessibility). Below the motif track: the predicted ATAC
