@@ -188,6 +188,10 @@ clinical use.
   per cell type and the contribution scores of REF and ALT as base letters (**120 bp** zooms in). An AAQ marked
   *(est.)* comes from 5,000 peaks per fold until the full reference is computed; the dot beside a cell type is amber
   for the estimate, blue for all peaks.
+
+![AlphaGenome Atlas with ChromBPNet: rs17293632 (SMAD3) scored by three smooth muscle and endothelial models](images/alphagenome-chrombpnet.png)
+
+![ChromBPNet tracks at 120 bp: predicted ATAC (ALT − REF) and the contribution scores of REF and ALT over the AP-1 site](images/alphagenome-chrombpnet-tracks.png)
 - **In Genome Canvas** (hg38): the **AlphaGenome** button beside GREAT in the track library (its dot: green running,
   amber starting, grey off) opens a panel with the same on / off switch. When it is on,
   choose **AG1 · local** (the lab's GPUs, with the smooth muscle models) or **AG2 · API** (Google's AlphaGenome 2), a

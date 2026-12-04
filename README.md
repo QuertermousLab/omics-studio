@@ -13,8 +13,9 @@ Canvas), in three parts:
   (great.stanford.edu is offline): its web interface, flexible region input, and its interfaces for rGREAT and scripts, with request limits
   and result cleanup set live by an administrator ([great/README.md](great/README.md)).
 - **AlphaGenome** (`alphagenome/`, at `/alphagenome/`) — the lab's local AlphaGenome: predicted accessibility, histone
-  marks, RNA and variant effects in AlphaGenome Atlas, run on FREYA's GPUs only while someone needs it (Start on the page,
-  it stops by itself after an hour without use) ([alphagenome/README.md](alphagenome/README.md)).
+  marks, RNA and variant effects in AlphaGenome Atlas, plus the variant's ATAC effect from the lab's ChromBPNet models
+  (WashU, IGVF13, CZI cell types, mean of 5 folds, with contribution scores), run on FREYA's GPUs only while someone
+  needs it (Start on the page, it stops by itself after an hour without use) ([alphagenome/README.md](alphagenome/README.md)).
 - **Omics Canvas hub** (`hub/`) — spatial viewer, single-cell viewer and Perturb viewer
   (deck.gl viewers adapted from the lab's ATHENA Co-Lab), a home page, and a data manager that finds files
   on the server and converts `.h5ad`, `.h5mu`, Seurat / Signac / SingleCellExperiment `.rds`, 10x `.h5`,
