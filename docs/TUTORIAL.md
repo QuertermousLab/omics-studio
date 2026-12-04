@@ -179,6 +179,14 @@ clinical use.
   biosample and tracks on the left, then **Run prediction**. For a variant, fill in position / REF / ALT, or resolve
   an rsID, and switch the view between REF, ALT and Δ at the top right. **AlphaGenome** at its top left goes back to the
   start / stop page, **Omics Studio** to the home page.
+- **ChromBPNet** in the Atlas: switch on **CHROMBPNET · ATAC** below *Variant effect*, choose **WashU**, **IGVF13** or
+  **CZI** and up to 8 cell types, then **Score variant** (or run the AlphaGenome variant prediction: ChromBPNet scores it
+  too). Each cell type's score is the mean of its 5 folds, as the lab's ChromBPNet variant scoring computes it: log₂
+  fold change ALT / REF, JSD, active allele quantile (AAQ), IPS, in a peak, and **HIT** when |log₂FC| ≥ 0.25,
+  AAQ ≥ 0.05 and the variant lies in a peak (or increases accessibility). Below the motif track: the predicted ATAC
+  per cell type and the contribution scores of REF and ALT as base letters (**120 bp** zooms in). An AAQ marked
+  *(est.)* comes from 5,000 peaks per fold until the full reference is computed; the dot beside a cell type is amber
+  for the estimate, blue for all peaks.
 - **In Genome Canvas** (hg38): the **AlphaGenome** button beside GREAT in the track library (its dot: green running,
   amber starting, grey off) opens a panel with the same on / off switch. When it is on,
   choose **AG1 · local** (the lab's GPUs, with the smooth muscle models) or **AG2 · API** (Google's AlphaGenome 2), a

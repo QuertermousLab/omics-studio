@@ -24,7 +24,10 @@ esac
 # AlphaGenome's settings: the proxy port of this host, Python and the GPU ports (config.env + hosts/<host>.env)
 # shellcheck source=/dev/null
 source "${ROOT}/deploy/common.sh"
-services=(alphagenome-worker@0.service alphagenome-worker@1.service alphagenome-ui.service alphagenome-proxy.service)
+# ChromBPNet's worker (where its environment exists) is one of AlphaGenome's own services: its polls of the proxy
+# are not someone using the model
+services=(alphagenome-worker@0.service alphagenome-worker@1.service alphagenome-ui.service alphagenome-proxy.service
+  alphagenome-chrombpnet.service)
 log_dir="${ROOT}/deploy/logs/${ALPHAGENOME_HOSTNAME}"
 start_log="${log_dir}/omics-studio-start.log"
 start_pid="${XDG_RUNTIME_DIR:-/tmp}/alphagenome-omics-studio-start.pid"
@@ -67,7 +70,7 @@ status_json() {
   STATES="${states[*]}" READY="${ready}" GPUS="${gpus}" USERS="${users}" STARTING="$(starting && echo 1 || echo 0)" \
   PORT="${PUBLIC_REST_PORT}" HOSTNAME_S="${ALPHAGENOME_HOSTNAME}" START_LOG="${start_log}" python3 - <<'EOF'
 import json, os
-names = ["worker0", "worker1", "ui", "proxy"]
+names = ["worker0", "worker1", "ui", "proxy", "chrombpnet"]
 states = dict(zip(names, os.environ["STATES"].split()))
 try:
     ready = json.loads(os.environ["READY"] or "null")
@@ -93,7 +96,7 @@ except OSError:
     pass
 ok = isinstance(ready, dict) and ready.get("ready") is True and ready.get("healthy") == 2
 print(json.dumps({"host": os.environ["HOSTNAME_S"], "port": int(os.environ["PORT"]), "services": states,
-                  "running": any(v in ("active", "activating", "reloading") for v in states.values()),
+                  "running": any(states.get(k) in ("active", "activating", "reloading") for k in names[:4]),
                   "ready": bool(ok and states.get("ui") == "active"), "starting": os.environ["STARTING"] == "1",
                   "gpus": gpus, "users": users, "startLog": tail}))
 EOF

@@ -247,5 +247,17 @@ class RemoteScript(unittest.TestCase):
             self.assertIn("refused", p.stderr)
 
 
+class Activity(unittest.TestCase):
+    def test_predictions_count_as_use(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        import server
+
+        for path in ("/alphagenome/ui-api/predict_tracks", "/alphagenome/api/predict", "/alphagenome/ui-api/chrombpnet/predict"):
+            self.assertTrue(server.ACTIVITY.match(path), path)
+        # the pages' polls do not keep the GPUs busy
+        for path in ("/alphagenome/api/health", "/alphagenome/ui-api/chrombpnet/models", "/alphagenome/ui-api/custom-tracks"):
+            self.assertFalse(server.ACTIVITY.match(path), path)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,11 @@ User documentation: [README.md](README.md). The repository rules in [../AGENTS.m
   misses assets under basePath in this build).
   Never rebuild its `ui/dist` without restarting its web services afterwards (`remote.sh restart-web`): a running Atlas
   serves its assets from that folder. CHAMPAGNE shares the folder.
+- **ChromBPNet** (2026-12-04): `deploy/chrombpnet_worker.py` in AlphaGenome's folder (unit `alphagenome-chrombpnet`,
+  official TensorFlow ChromBPNet in `~/miniconda3/envs/chrombpnet`, not the `chrombpnet_torch` port while it is in development: the user's word),
+  started and stopped with the Atlas; `remote.sh` counts it among AlphaGenome's own services (its polls of the proxy
+  are not a user). Its background peak references pause while AlphaGenome's worker on that GPU is busy.
+  The user allowed logging in to FREYA from THOR with the account's own SSH key to set it up and test it.
 - **The GPUs belong to people's work**: never stop AlphaGenome while batch jobs or other programs use it (that is what
   `stop` refuses; `stop-force` is for administrators on the page), and never stop it if it was started by hand on the
   server. Only a page start is stopped automatically.

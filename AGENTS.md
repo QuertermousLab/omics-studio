@@ -39,7 +39,8 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
   [auth/AGENTS.md](auth/AGENTS.md): never turn it off or open a route without the user's word.
 - `alphagenome/` (standard library, `alphagenome/server.py` on 127.0.0.1:8897, `vizhub-alphagenome.service`): AlphaGenome at
   `/alphagenome/`, started on demand on FREYA's GPUs (restricted SSH key, tunnel, idle stop) and serving the lab's
-  AlphaGenome Atlas (`~/baldar/alphagenome`, basePath `/alphagenome`); see [alphagenome/AGENTS.md](alphagenome/AGENTS.md).
+  AlphaGenome Atlas (`~/baldar/alphagenome`, basePath `/alphagenome`), which also scores variants with the lab's ChromBPNet
+  models (WashU, IGVF13, CZI; 2026-12-04); see [alphagenome/AGENTS.md](alphagenome/AGENTS.md).
 - `great/` (standard library, `great/server.py` on 127.0.0.1:8894, `vizhub-great.service`): GREAT region set enrichment at
   `/great/`; see [great/AGENTS.md](great/AGENTS.md). Its workspaces and server files are Genome Canvas's.
 - The home page groups the tools (`hub/web/pages/hub.html`, `.tool-group`): *Genome and regions* (Genome Canvas,

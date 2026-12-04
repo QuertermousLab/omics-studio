@@ -41,7 +41,7 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 # Requests that mean someone is working with the model (the pages also poll health and the track list every 15 s:
 # an open but forgotten tab does not keep the GPUs busy)
 ACTIVITY = re.compile(r"^/alphagenome/(?:$|(?:api|ui-api)/(?:predict|predict_tracks|genes|motifs|variant-search|"
-                      r"gene-search)|ui-api/custom-tracks/[^/]+/values)")
+                      r"gene-search)|ui-api/custom-tracks/[^/]+/values|ui-api/chrombpnet/predict)")
 OTHERS_RECENT = 10 * 60  # someone else used it in the last 10 minutes: only an administrator may stop it
 TYPES = {".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}

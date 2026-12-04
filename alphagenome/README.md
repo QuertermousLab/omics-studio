@@ -44,6 +44,18 @@ browser ── gateway :8892 ── alphagenome/server.py :8897 (THOR)
 - The Atlas is served unchanged through the tunnel; the path stays `/alphagenome/…`. Omics Studio's session cookie is
   not passed on, and responses come uncompressed (the Atlas would answer zstd, which not every browser reads).
 
+## ChromBPNet
+
+The Atlas's **CHROMBPNET · ATAC** section (rail, below *Variant effect*) scores the variant with the lab's ChromBPNet
+models: the WashU, IGVF13 and CZI groups of cell-type models, each the mean of its 5 folds, scored as
+`~/baldar/app/chrombpnet_varscore` does (log2 fold change ALT / REF of the predicted counts, JSD of the profiles,
+active allele quantile among the fold's peaks, IPS, in a peak, the significance rule). Results are in the inspector and,
+below the motif track, as tracks per cell type: the predicted ATAC (REF, ALT or ALT − REF, the view's toggle) and the
+DeepSHAP counts contribution scores of REF and ALT as base letters (**120 bp** zooms in to read them). It runs on FREYA
+with AlphaGenome (`deploy/chrombpnet_worker.py` there, started and stopped with it) and counts as use for the idle stop.
+The AAQ is estimated from 5,000 peaks per fold until the full peak references are computed in the background
+(AlphaGenome's `deploy/README.md` has the details).
+
 ## Setting it up
 
 1. `deploy/site.env`: `VIZHUB_ALPHAGENOME_SSH=quanyiz@<FREYA's address>`, then `./vizhubctl configure --yes` and
