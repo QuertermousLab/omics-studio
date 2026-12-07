@@ -116,16 +116,16 @@
           <label>Environment lines run before every job (after the account's ~/.bashrc) <textarea name="setup" rows="3" cols="60" placeholder="e.g. export PATH=/usr/local/bin:$PATH"></textarea></label>
           <fieldset><legend>E-mail when a job ends</legend>
             <label>Send with <select name="method"><option value="sendmail">sendmail on THOR</option><option value="smtp">an SMTP server</option><option value="ssh">sendmail on another server</option></select></label>
-            <label>From <input type="text" name="from" placeholder="Omics Workbench &lt;account@THOR-cvmed.stanford.edu&gt;" size="40"></label>
+            <label class="sv-wide">From <input type="text" name="from" placeholder="Omics Workbench &lt;account@THOR-cvmed.stanford.edu&gt;" size="40"></label>
             <label data-mail="smtp">SMTP host <input type="text" name="host" placeholder="smtp.example.org"></label>
-            <label data-mail="smtp">Port <input type="number" name="port" value="25" style="width:80px"></label>
+            <label data-mail="smtp">Port <input type="number" name="port" value="25"></label>
             <label data-mail="smtp" class="sv-inline"><input type="checkbox" name="starttls"> STARTTLS</label>
             <label data-mail="smtp">SMTP account <input type="text" name="user" autocomplete="off"></label>
             <label data-mail="smtp">SMTP password <input type="password" name="password" autocomplete="new-password"></label>
             <label data-mail="ssh">Server (its id in the list) <input type="text" name="server" placeholder="loki"></label>
             <p class="ad-muted" data-mail="sendmail">THOR's postfix delivers the mail itself. Use “Send a test e-mail” (and check the spam folder); if it does not arrive, send through an SMTP server or another server.</p>
           </fieldset>
-          <label>s3 buckets: one per line, <code>bucket profile region</code> (profiles of ~/.aws/credentials) <textarea name="buckets" rows="3" cols="60" placeholder="my-delivery-bucket default us-east-2"></textarea></label>
+          <label><span>s3 buckets: one per line, <code>bucket profile region</code> (profiles of ~/.aws/credentials)</span> <textarea name="buckets" rows="3" cols="60" placeholder="my-delivery-bucket default us-east-2"></textarea></label>
           <div class="ad-actions"><button class="primary-button small" type="submit">Save</button><button class="secondary-button small" type="button" id="wb-mail-test">Send a test e-mail</button>
             <span class="ad-message" id="wb-message"></span></div>
         </form>

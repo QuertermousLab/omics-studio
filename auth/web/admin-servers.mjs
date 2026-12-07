@@ -56,7 +56,7 @@ async function seal(text) {
 // ---------------------------------------------------------------- charts (inline SVG, theme colors)
 
 function sparkline(history, index, max, label, format = (v) => v.toFixed(0)) {
-  const values = history.map((h) => h[index]);
+  const values = history.map((h) => h[index] ?? 0);
   if (values.length < 2) return `<div class="sv-spark"><span>${label}</span><small>collecting…</small></div>`;
   const top = max ?? Math.max(...values, 1);
   const w = 220, h = 38;
@@ -71,6 +71,29 @@ const meter = (pct, label) => {
   const p = Math.max(0, Math.min(100, pct || 0));
   return `<span class="sv-meter ${p > 85 ? "hot" : p > 60 ? "warm" : ""}" title="${esc(label)}"><i style="width:${p}%"></i></span>`;
 };
+
+// the GPUs: use, memory and temperature of each, and who holds its memory (nvidia-smi's compute processes)
+function gpuTable(gpus) {
+  const holders = (g) => {
+    const by = {};
+    for (const p of g.processes || []) {
+      const x = (by[p.user] ??= { mem: 0, commands: new Set() });
+      x.mem += p.mem;
+      x.commands.add(p.command);
+    }
+    return Object.entries(by).sort((a, b) => b[1].mem - a[1].mem)
+      .map(([user, x]) => `<span class="sv-holder" title="${esc([...x.commands].filter(Boolean).join(", "))}"><b>${esc(user)}</b> ${bytes(x.mem)}</span>`).join("")
+      || '<span class="ad-muted">free</span>';
+  };
+  return `<div class="sv-gpus"><h3>GPUs</h3><table class="ad-table"><thead><tr><th>GPU</th><th>Use</th><th>Memory</th><th class="num">°C</th><th>Used by</th></tr></thead><tbody>
+    ${gpus.map((g) => {
+      const mem = g.mem_total ? (100 * g.mem_used) / g.mem_total : 0;
+      return `<tr><td class="sv-nowrap">${g.index}: ${esc(g.name)}</td>
+        <td><span class="sv-gauge">${meter(g.util, `${g.util}%`)}<b>${g.util.toFixed(0)}%</b></span></td>
+        <td><span class="sv-gauge">${meter(mem, "")}<b>${bytes(g.mem_used)} / ${bytes(g.mem_total)}</b></span></td>
+        <td class="num">${Math.round(g.temp)}</td><td>${holders(g)}</td></tr>`;
+    }).join("")}</tbody></table></div>`;
+}
 
 function coreGrid(cores) {
   return `<div class="sv-cores" title="Each square is a CPU core (darker = busier)">${cores.map((c) => `<i style="--v:${Math.min(100, c) / 100}" title="${c}%"></i>`).join("")}</div>`;
@@ -92,6 +115,10 @@ function card(entry) {
   const d = r.data;
   const mem = 100 * (1 - d.mem_available / d.mem_total);
   const swap = d.swap_total ? 100 * (1 - d.swap_free / d.swap_total) : 0;
+  const gpus = d.gpus || [];
+  const gpuUse = gpus.length ? gpus.reduce((a, g) => a + g.util, 0) / gpus.length : 0;
+  const gpuUsed = gpus.reduce((a, g) => a + g.mem_used, 0), gpuTotal = gpus.reduce((a, g) => a + g.mem_total, 0);
+  const gpuMem = gpuTotal ? (100 * gpuUsed) / gpuTotal : 0;
   return `<div class="ad-card sv-card" data-sid="${esc(s.id)}">
     <div class="sv-head"><h2>${esc(s.name)} <span class="ad-state active">online</span></h2>
       <span class="ad-muted">${esc(d.hostname)} · ${esc(s.user)}@${esc(s.host)} · up ${duration(d.uptime)} · ${ago(r.time)} (${r.latency} s)</span>
@@ -104,19 +131,22 @@ function card(entry) {
       <div><span>Swap</span>${meter(swap, "")}<b>${swap.toFixed(0)}%</b><small>${bytes(d.swap_total - d.swap_free)} of ${bytes(d.swap_total)}</small></div>
       <div><span>Disk</span><b>${rate(d.disk_read)}</b><small>read · ${rate(d.disk_write)} write</small></div>
       <div><span>Network</span><b>${rate(d.net_rx)}</b><small>in · ${rate(d.net_tx)} out</small></div>
+      ${gpus.length ? `<div><span>GPU</span>${meter(gpuUse, "")}<b>${gpuUse.toFixed(0)}%</b><small>mean of ${gpus.length} · ${gpus.filter((g) => g.util >= 5).length} busy</small></div>
+      <div><span>GPU memory</span>${meter(gpuMem, "")}<b>${gpuMem.toFixed(0)}%</b><small>${bytes(gpuUsed)} of ${bytes(gpuTotal)}</small></div>` : ""}
     </div>
     ${coreGrid(d.cores)}
+    ${gpus.length ? gpuTable(gpus) : ""}
     <div class="sv-sparks">${sparkline(h, 1, 100, "CPU %")}${sparkline(h, 2, 100, "Memory %")}${sparkline(h, 3, d.ncpu, "Load")}
-      ${sparkline(h, 4, null, "Disk read", rate)}${sparkline(h, 5, null, "Disk write", rate)}${sparkline(h, 6, null, "Net in", rate)}${sparkline(h, 7, null, "Net out", rate)}</div>
+      ${sparkline(h, 4, null, "Disk read", rate)}${sparkline(h, 5, null, "Disk write", rate)}${sparkline(h, 6, null, "Net in", rate)}${sparkline(h, 7, null, "Net out", rate)}
+      ${gpus.length ? `${sparkline(h, 8, 100, "GPU %")}${sparkline(h, 9, 100, "GPU memory %")}` : ""}</div>
     <div class="sv-cols">
       <div><h3>Logged in (${d.users.length})</h3>${d.users.length ? `<table class="ad-table"><tbody>${d.users.map((u) => `<tr><td><b>${esc(u.user)}</b></td><td class="num">${u.sessions}</td><td><small>${esc(u.from.join(", "))}</small></td></tr>`).join("")}</tbody></table>` : '<p class="ad-muted">nobody</p>'}</div>
       <div><h3>Accounts using the server</h3><table class="ad-table"><thead><tr><th>Account</th><th class="num">CPU</th><th class="num">Memory</th><th class="num">Procs</th></tr></thead><tbody>
         ${d.accounts.map((a) => `<tr><td>${esc(a.user)}</td><td class="num">${a.cpu.toFixed(0)}%</td><td class="num">${bytes(a.rss)}</td><td class="num">${a.procs}</td></tr>`).join("") || '<tr><td colspan="4" class="ad-muted">idle</td></tr>'}</tbody></table></div>
     </div>
-    <details class="sv-more"><summary>Processes, GPUs and disks</summary>
+    <details class="sv-more"><summary>Processes and disks</summary>
       <table class="ad-table"><thead><tr><th>Account</th><th class="num">PID</th><th class="num">CPU</th><th class="num">Memory</th><th class="num">Running</th><th>Command</th></tr></thead><tbody>
         ${d.processes.map((p) => `<tr><td>${esc(p.user)}</td><td class="num">${p.pid}</td><td class="num">${p.cpu.toFixed(0)}%</td><td class="num">${bytes(p.rss)}</td><td class="num">${duration(p.elapsed)}</td><td><code>${esc(p.command)}</code></td></tr>`).join("") || '<tr><td colspan="6" class="ad-muted">no busy processes</td></tr>'}</tbody></table>
-      ${d.gpus.length ? `<table class="ad-table"><thead><tr><th>GPU</th><th class="num">Use</th><th class="num">Memory</th><th class="num">°C</th></tr></thead><tbody>${d.gpus.map((g) => `<tr><td>${g.index}: ${esc(g.name)}</td><td class="num">${g.util}%</td><td class="num">${bytes(g.mem_used)} / ${bytes(g.mem_total)}</td><td class="num">${g.temp}</td></tr>`).join("")}</tbody></table>` : ""}
       <table class="ad-table"><thead><tr><th>Mount</th><th>Type</th><th class="num">Size</th><th class="num">Free</th><th></th></tr></thead><tbody>
         ${d.filesystems.map((f) => `<tr><td><code>${esc(f.mount)}</code></td><td>${esc(f.kind)}</td><td class="num">${bytes(f.size)}</td><td class="num">${bytes(f.free)}</td><td>${meter(100 * (1 - f.free / f.size), "")}</td></tr>`).join("")}</tbody></table>
     </details></div>`;

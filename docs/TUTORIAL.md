@@ -34,11 +34,12 @@ Open **http://171.65.68.140:8892** (THOR). From outside Stanford, connect to the
 - Five wrong passwords in a row lock the account and the computer out for 15 minutes. JupyterLab (`/lab`) keeps its
   own sign-in, and GREAT's programming interfaces (rGREAT, `greatStart.php`) work without signing in.
 
-The home page (`/`; every module has its own address below it: `/genome-canvas/`, `/great/`, `/spatial/`,
-`/single-cell/`, `/crispr/`, `/workbench/`) groups the modules — *Genome and regions* (Genome Canvas, GREAT), *Omics
-Canvas: single-cell, spatial and CRISPR screens* and *Omics Workbench: analysis on the lab's servers* — and shows
-whether each service is online and how many datasets your workspace has in each (*yours*) and how many the lab shares
-([section 6](#6-shared-data)).
+The home page (`/`; every module has its own address below it: `/genome-canvas/`, `/great/`, `/alphagenome/`,
+`/spatial/`, `/single-cell/`, `/crispr/`, `/workbench/`) groups the modules — *Genome and regions* (Genome Canvas,
+GREAT, AlphaGenome), *Omics Canvas: single-cell, spatial and CRISPR screens* and *Omics Workbench: analysis on the
+lab's servers* — and shows whether each service is online (AlphaGenome: *running*, or *start on demand* —
+[below](#alphagenome-predictions-from-sequence)), how many datasets your workspace has in each viewer (*yours*) and
+how many the lab shares ([section 6](#6-shared-data)).
 
 ![Home page, light and dark](images/hub.png)
 
@@ -511,7 +512,9 @@ close the page, the browser or the app; **Jobs** lists them.
   log counts, with floors and caps; TSS enrichment, nucleosome signal and FRiP for ATAC) with a figure per sample; edit
   them on the job's page and **Continue** to filter, cluster, transfer labels from a reference (its label column is
   detected or chosen) and save RDS and h5ad / h5mu. **Seurat only** analyses Cell Ranger outputs that already exist.
-- Administrators see every server's load in **Admin → Servers** and set the e-mail method in **Admin → Workbench**.
+- Administrators see every server's load in **Admin → Servers** (CPU, memory, disks and network, and on GPU servers
+  each GPU's use and memory and whose jobs hold it) and set the e-mail method in **Admin → Workbench**. The server
+  chooser on the analysis pages shows how busy a server's GPUs are.
 
 ## 10. Tips
 

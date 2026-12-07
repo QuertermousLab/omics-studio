@@ -173,7 +173,7 @@ export function bindBrowse(root: HTMLElement, filters: Record<string, RegExp> = 
 export interface ServerRow {
   id: string; name: string; host: string; state: string; default: boolean; enabled: boolean; ncpu?: number; cpu?: number; iowait?: number;
   load?: number[]; mem_total?: number; mem_available?: number; disk_read?: number; disk_write?: number; net_rx?: number; net_tx?: number;
-  users?: number; gpus?: number; free_cores?: number; error?: string; time?: number;
+  users?: number; gpus?: number; gpu?: number | null; free_cores?: number; error?: string; time?: number;
 }
 
 export const loadServers = () => wb<{ servers: ServerRow[]; interval: number }>('servers');
@@ -190,7 +190,7 @@ export function serverCard(s: ServerRow, selected = false) {
     <span class="wb-server__head"><b>${esc(s.name)}</b><span class="chip ${online ? 'chip--ok' : s.state === 'offline' ? 'chip--bad' : ''}">${esc(s.state)}</span></span>
     ${online ? `<span class="wb-server__row"><span>CPU</span>${bar(s.cpu!, `${s.cpu}% busy`)}<span class="mono">${Math.round(s.cpu!)}%</span></span>
       <span class="wb-server__row"><span>Memory</span>${bar(mem, `${fmtBytes(s.mem_available)} free`)}<span class="mono">${Math.round(mem)}%</span></span>
-      <span class="wb-server__facts muted small">${s.ncpu} cores · load ${s.load![0].toFixed(1)} · ~${s.free_cores} free · ${fmtBytes(s.mem_available)} free${s.gpus ? ` · ${s.gpus} GPU` : ''} · ${s.users} logged in</span>`
+      <span class="wb-server__facts muted small">${s.ncpu} cores · load ${s.load![0].toFixed(1)} · ~${s.free_cores} free · ${fmtBytes(s.mem_available)} free${s.gpus ? ` · ${s.gpus} GPU${s.gpu != null ? ` ${s.gpu.toFixed(0)}% busy` : ''}` : ''} · ${s.users} logged in</span>`
       : `<span class="muted small">${esc(s.error ?? (s.state === 'unknown' ? 'checking…' : 'not monitored'))}</span>`}
   </button>`;
 }

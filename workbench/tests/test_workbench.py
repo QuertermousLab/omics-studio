@@ -21,6 +21,7 @@ import jobs  # noqa: E402
 import pipelines  # noqa: E402
 import remote  # noqa: E402
 import server  # noqa: E402
+import servers  # noqa: E402
 
 
 def bash_ok(text):
@@ -353,6 +354,30 @@ class Gateway(unittest.TestCase):
         for b in backends.values():
             b.shutdown()
         g.shutdown()
+
+
+class GpuMonitor(unittest.TestCase):
+    """The collector with a fake nvidia-smi on PATH: GPUs, the processes holding their memory and the history columns."""
+
+    def test_gpus_and_their_processes(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "nvidia-smi"
+            fake.write_text("#!/bin/sh\n"
+                            "case \"$1\" in --query-gpu=*) echo '0, NVIDIA L4, 97, 7179, 23034, 61, GPU-a'; "
+                            "echo '1, NVIDIA L4, 3, 0, 23034, 40, GPU-b';;\n"
+                            "--query-compute-apps=*) echo \"GPU-a, $PPID, 7172\";; esac\n")
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH="{}:{}".format(d, os.environ["PATH"]))
+            out = subprocess.run([sys.executable, "-"], input=servers.COLLECTOR, capture_output=True, text=True, env=env, timeout=60)
+        data = json.loads(out.stdout.strip().splitlines()[-1])
+        first, second = data["gpus"]
+        self.assertEqual((first["index"], first["util"], first["mem_total"]), (0, 97.0, 23034 * 2**20))
+        self.assertEqual(len(first["processes"]), 1)
+        self.assertEqual(first["processes"][0]["mem"], 7172 * 2**20)
+        self.assertNotEqual(first["processes"][0]["user"], "?")  # the collector's own pid, found by ps
+        self.assertEqual(second["processes"], [])
+        self.assertEqual(servers.gpu_sample(data["gpus"]), [50.0, round(100 * 7179 / 46068, 1)])
+        self.assertEqual(servers.gpu_sample([]), [None, None])
 
 
 if __name__ == "__main__":
