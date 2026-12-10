@@ -37,6 +37,30 @@
       return /[",\n\r]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
     }).join(',')).join('\n') + '\n';
   const pOf = (nlog: number) => 10 ** -nlog;
+
+  /** A table's sort: the column key and its direction ('' = the table's own order). */
+  type Sort = { key: string; desc: boolean };
+  /** A header cell that sorts its table when clicked (the table's click handler calls `resort`). */
+  const th = (label: string, key: string, s: Sort, title: string) =>
+    `<th class="cx-sort" data-sort="${key}" aria-sort="${s.key === key ? (s.desc ? 'descending' : 'ascending') : 'none'}" title="${esc(title)}">${label}`
+    + `<span class="cx-arrow">${s.key === key ? (s.desc ? '▼' : '▲') : ''}</span></th>`;
+  /** A click on a sortable header: the sorted column flips, another one starts in its own first direction. */
+  const resort = (e: Event, s: Sort, firstDesc: Record<string, boolean>) => {
+    const key = (e.target as HTMLElement).closest<HTMLElement>('th[data-sort]')?.dataset.sort;
+    if (!key) return false;
+    s.desc = s.key === key ? !s.desc : firstDesc[key] ?? false;
+    s.key = key;
+    return true;
+  };
+  /** `items` sorted by `value` (stable; missing values last in both directions; names compared naturally). */
+  function sortBy<T>(items: T[], value: (x: T) => number | string | null | undefined, desc: boolean): T[] {
+    const missing = (v: unknown) => v == null || (typeof v === 'number' && Number.isNaN(v));
+    return items.map((x, i) => ({ x, i, v: value(x) })).sort((a, b) => {
+      if (missing(a.v) || missing(b.v)) return missing(a.v) === missing(b.v) ? a.i - b.i : missing(a.v) ? 1 : -1;
+      const c = typeof a.v === 'string' ? a.v.localeCompare(String(b.v), undefined, { numeric: true, sensitivity: 'base' }) : (a.v as number) - (b.v as number);
+      return (desc ? -c : c) || a.i - b.i;
+    }).map((o) => o.x);
+  }
   /** file name base: the screen (and, in a combined dataset, the screen inside it) */
   const fileBase = () => (screen.sample ? `${screen.id}_${screen.sample}` : screen.id);
   const save = (text: string, name: string) => {
@@ -59,6 +83,10 @@
     // elements without coordinates (e.g. SCEPTRE grna_target names) are keyed by their name
     const key = (t: Test) => (t.chrom ? `${t.chrom}:${t.start + 1}-${t.end}` : t.element ?? t.set);
     let shown: Test[] = [], selected: string | null = params.get('t');
+    const sort: Sort = { key: '', desc: false };  // '' = strongest first (P value)
+    const sortValue: Record<string, (t: Test) => number | string> = {
+      element: key, gene: (t) => t.gene, lfc: (t) => t.log2fc, fdr: (t) => -t.nlog10padj,
+    };
     $<HTMLInputElement>('q').placeholder = 'Gene, enhancer or chr:start-end';
     $('title-a').textContent = 'All enhancer–gene tests';
     $('hint-a').textContent = 'log2 fold change of the gene after CRISPRi of the enhancer · click a point';
@@ -74,8 +102,10 @@
     function render() {
       const q = $<HTMLInputElement>('q').value.trim(), sig = $<HTMLInputElement>('sig').checked;
       shown = tests.filter((t) => (!sig || t.significant) && matches(t, q)).sort((a, b) => b.nlog10p - a.nlog10p);
+      if (sort.key) shown = sortBy(shown, sortValue[sort.key], sort.desc);
       $('count').textContent = `${shown.length.toLocaleString()} of ${tests.length.toLocaleString()} tests · ${shown.filter((t) => t.significant).length} significant (FDR < ${screen.fdr ?? 0.1})`;
-      $('table').innerHTML = `<thead><tr><th>Enhancer</th><th>Gene</th><th>log2FC</th><th>FDR</th></tr></thead><tbody>${shown.slice(0, 400).map((t, i) =>
+      $('table').innerHTML = `<thead><tr>${th('Enhancer', 'element', sort, 'Sort by enhancer')}${th('Gene', 'gene', sort, 'Sort by gene')}${
+        th('log2FC', 'lfc', sort, 'Sort by log2 fold change')}${th('FDR', 'fdr', sort, 'Sort by FDR')}</tr></thead><tbody>${shown.slice(0, 400).map((t, i) =>
         `<tr data-i="${i}" class="${key(t) === selected ? 'on' : ''}${t.significant ? ' sig' : ''}"><td><span class="mono">${esc(key(t))}</span><br><span class="muted">${esc(t.set)}</span></td>
           <td><b>${esc(t.gene)}</b></td><td>${lfc(t.log2fc)}</td><td>${p10(t.nlog10padj)}</td></tr>`).join('')}</tbody>`;
       const sel = new Set(shown.map((t, i) => (key(t) === selected ? i : -1)).filter((i) => i >= 0));
@@ -121,7 +151,11 @@
       save(csv(testHeader, tests.filter((t) => key(t) === selected).map(testRow)), `${fileBase()}_${selected.replace(/[^\w.-]+/g, '_')}.csv`);
     });
     const select = (t: Test | undefined) => { selected = t ? key(t) : null; setUrl('t', selected); render(); };
-    $('table').onclick = (e) => { const tr = (e.target as HTMLElement).closest<HTMLElement>('tr[data-i]'); if (tr) select(shown[+tr.dataset.i!]); };
+    $('table').onclick = (e) => {
+      if (resort(e, sort, {})) return render();
+      const tr = (e.target as HTMLElement).closest<HTMLElement>('tr[data-i]');
+      if (tr) select(shown[+tr.dataset.i!]);
+    };
     plotA.onClick = (i) => i != null && select(shown[i]);
     $<HTMLInputElement>('q').oninput = render;
     $<HTMLInputElement>('sig').onchange = render;
@@ -135,6 +169,11 @@
     const ps = await new PerturbSeq(screen.base).load();
     const T = ps.targets, deg = (i: number) => T[i].up + T[i].down;
     let order: number[] = [], current = Math.max(0, T.findIndex((t) => t.name === params.get('t')));
+    // the target list starts with the targets that change the most genes; the affected-gene table with the lowest FDR
+    const listSort: Sort = { key: 'deg', desc: true }, degSort: Sort = { key: 'fdr', desc: false };
+    const listValue: Record<string, (i: number) => number | string | undefined> = {
+      name: (i) => T[i].name, kd: (i) => T[i].knockdown?.log2fc, deg,
+    };
     if (!params.get('t')) current = T.map((_, i) => i).sort((a, b) => deg(b) - deg(a))[0];
     $<HTMLInputElement>('q').placeholder = 'Target gene';
     $('sig-label').textContent = 'Knockdown confirmed only';
@@ -144,10 +183,12 @@
 
     function renderList() {
       const q = $<HTMLInputElement>('q').value.trim().toLowerCase(), sig = $<HTMLInputElement>('sig').checked;
-      order = T.map((_, i) => i).filter((i) => (!q || T[i].name.toLowerCase().startsWith(q)) && (!sig || T[i].knockdown?.significant))
-        .sort((a, b) => deg(b) - deg(a) || a - b);
+      order = sortBy(T.map((_, i) => i).filter((i) => (!q || T[i].name.toLowerCase().startsWith(q)) && (!sig || T[i].knockdown?.significant)),
+        listValue[listSort.key], listSort.desc);
       $('count').textContent = `${order.length} of ${T.length} targets · ${ps.genes.length.toLocaleString()} readout genes`;
-      $('table').innerHTML = `<thead><tr><th>Target</th><th>Knockdown</th><th>↓ / ↑ genes</th></tr></thead><tbody>${order.map((i) => {
+      $('table').innerHTML = `<thead><tr>${th('Target', 'name', listSort, 'Sort by target gene')}${
+        th('Knockdown', 'kd', listSort, 'Sort by knockdown log2 fold change (targets not tested last)')}${
+        th('↓ / ↑ genes', 'deg', listSort, 'Sort by the number of affected genes (down + up)')}</tr></thead><tbody>${order.map((i) => {
         const t = T[i], k = t.knockdown;
         return `<tr data-i="${i}" class="${i === current ? 'on' : ''}"><td><b>${esc(t.name)}</b></td>
           <td>${k ? `${lfc(k.log2fc)} ${k.significant ? '✓' : '<span class="muted">n.s.</span>'}` : '—'}</td>
@@ -189,8 +230,12 @@
       });
       plotB.onClick = (k) => k != null && lookupGene(ps.genes[e.index[k]]);
 
-      const sig: number[] = [];
+      let sig: number[] = [];
       for (let k = 0; k < e.index.length; k++) if (e.nlog10padj[k] >= SIGNIFICANT) sig.push(k);
+      const degValue: Record<string, (k: number) => number | string> = {
+        gene: (k) => ps.genes[e.index[k]], lfc: (k) => e.log2fc[k], fdr: (k) => -e.nlog10padj[k],
+      };
+      sig = sortBy(sig, degValue[degSort.key], degSort.desc);
       const kd = t.knockdown;
       $('detail').innerHTML = `<h3>${esc(t.name)}</h3>
         <p class="muted">guides at <span class="mono">${esc(t.chrom)}:${(t.start + 1).toLocaleString()}-${t.end.toLocaleString()}</span> · ${t.guides} guides ·
@@ -198,7 +243,8 @@
           ${t.tested.toLocaleString()} readout genes tested</p>
         <div class="btns">${linkButtons(t.name)}<button type="button" class="btn btn--light btn--sm" data-csv>Download all ${t.tested.toLocaleString()} results (CSV)</button></div>
         <h4>${sig.length} affected genes (FDR < 0.1)</h4>
-        ${sig.length ? `<div class="cx-table cx-table--short"><table class="table"><thead><tr><th>Gene</th><th>log2FC</th><th>FDR</th></tr></thead><tbody>
+        ${sig.length ? `<div class="cx-table cx-table--short"><table class="table" data-deg><thead><tr>${th('Gene', 'gene', degSort, 'Sort by gene')}${
+          th('log2FC', 'lfc', degSort, 'Sort by log2 fold change')}${th('FDR', 'fdr', degSort, 'Sort by FDR')}</tr></thead><tbody>
           ${sig.slice(0, 200).map((k) => `<tr data-g="${esc(ps.genes[e.index[k]])}"><td><b>${esc(ps.genes[e.index[k]])}</b></td><td>${lfc(e.log2fc[k])}</td><td>${p10(e.nlog10padj[k])}</td></tr>`).join('')}
           </tbody></table></div>` : '<p class="muted">None at FDR < 0.1.</p>'}`;
       $('detail').querySelector<HTMLElement>('[data-csv]')!.onclick = () => {
@@ -207,7 +253,8 @@
           [ps.genes[e.index[k]], ...(ids ? [ps.geneIds[e.index[k]]] : []), e.log2fc[k], pOf(e.nlog10p[k]), pOf(e.nlog10padj[k]), e.nlog10padj[k] >= SIGNIFICANT])),
           `${fileBase()}_${t.name}.csv`);
       };
-      $('detail').querySelector('tbody')?.addEventListener('click', (ev) => {
+      $('detail').querySelector('[data-deg]')?.addEventListener('click', (ev) => {
+        if (resort(ev, degSort, { lfc: false })) { renderTarget(); return; }
         const g = (ev.target as HTMLElement).closest<HTMLElement>('tr[data-g]')?.dataset.g;
         if (g) lookupGene(g);
       });
@@ -260,7 +307,11 @@
       renderTarget();
     }
 
-    $('table').onclick = (e) => { const tr = (e.target as HTMLElement).closest<HTMLElement>('tr[data-i]'); if (tr) selectTarget(+tr.dataset.i!); };
+    $('table').onclick = (e) => {
+      if (resort(e, listSort, { deg: true })) return renderList();
+      const tr = (e.target as HTMLElement).closest<HTMLElement>('tr[data-i]');
+      if (tr) selectTarget(+tr.dataset.i!);
+    };
     $<HTMLInputElement>('q').oninput = renderList;
     $<HTMLInputElement>('sig').onchange = renderList;
     $<HTMLInputElement>('find').addEventListener('keydown', (e) => { if (e.key === 'Enter') lookupGene((e.target as HTMLInputElement).value); });

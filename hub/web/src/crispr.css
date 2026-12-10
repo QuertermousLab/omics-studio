@@ -19,6 +19,10 @@
   .cx-table .table { font-size: .84rem; }
   .cx-table .table td { padding: 7px 10px; }
   .cx-table tbody tr { cursor: pointer; }
+  .cx-table thead th { position: sticky; top: 0; z-index: 1; background: var(--white); }
+  th.cx-sort { cursor: pointer; user-select: none; white-space: nowrap; }
+  th.cx-sort:hover, th.cx-sort[aria-sort="ascending"], th.cx-sort[aria-sort="descending"] { color: var(--ink); }
+  .cx-arrow { display: inline-block; width: 1.1em; margin-left: 2px; font-size: .8em; }
   .cx-table tbody tr.on { background: var(--terra-tint); }
   .cx-table tbody tr.sig td:first-child { box-shadow: inset 3px 0 0 var(--terra); }
   .mono { font-family: var(--font-mono); font-size: .78rem; }
