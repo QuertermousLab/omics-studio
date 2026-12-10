@@ -86,6 +86,17 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
 - CRISPR screen reports (HTML pages opened from the explorer) are kept per data folder in `state/reports.json`
   (`add` / `hide` lists) and also found next to a screen's source (`found_reports`); `/hub/api/reports/<id>/…` serves
   a report's own folder only.
+- Gene programs (2026-12-10): every screen whose reports (added or found) include a PerturbNMF program viewer
+  (`program_viewer.html` with `const PROGRAMS` / `const META`) shows under each target the programs it changes, read
+  from that page (`hub/program_reports.py`: the regulator volcanoes and the report's own significance flag), linked to
+  `#program-N` there. Not tied to one dataset: link the report to the screen and it appears.
+- Other analyses of a screen and short program names: `state/screen-links.json`, keyed by the screen's data folder like
+  `reports.json` (format in `hub/server.py`, "screen links"; read again when it changes, no restart), served by
+  `/hub/api/screen-links/<dataset>/<sample or _>/…` (open like `/hub/api/data/`). The 971-gene HCASMC screen: SCEPTRE ·
+  IGVF (default) and Mixscale (`/nfs/baldar/quanyiz/SplitPool/Large/Markers/gene.vizhub`, from `…/Markers/gene`, whose
+  log2FC is control vs perturbed: negated); program names in `state/program-names/hcasmc-serumfed-k50.json` (short names
+  combining the Excel's annotation_TQ, annotation_QZ and AI_Annotation, the same as the public Perturb Atlas,
+  QuertermousLab/perturb-atlas; edit them there, no restart). Without a names file the report's own labels are shown.
 - Module scores (`hub/module_score.py`): rank caches in `state/module-cache/<folder key>-<assay>/` (rebuilt when
   `expr.bin` changes; safe to delete), saved scores in `state/module-scores/<folder key>/` (index.json + `<id>.f32`;
   user data — keep). The folder key is the slide folder's path, so every dataset of that folder shares them.

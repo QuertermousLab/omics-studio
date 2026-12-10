@@ -155,6 +155,15 @@ folder; the page only offers what that viewer reads and points to the right one 
   (`…/perturbnmf/gene_program_explorer/report/*.html`, found on its own) or any HTML page located with the folder
   button next to them (or **Reports…** on the CRISPR datasets page) — open from buttons named by the page's title
   ("Gene Program Explorer") next to the explorer's screen picker, for everyone who has the screen.
+  When one of a screen's reports is a PerturbNMF program viewer (`program_viewer.html`), the Perturb viewer lists
+  under each target the gene programs it changes, read from that page (`hub/program_reports.py`), each linked to the
+  program's page there. A screen can also have other analyses of the same targets (an **Analysis** switch in the
+  viewer's header) and short program names, set per data folder in `state/screen-links.json`;
+  `hub/converters/mixscale_to_viewer.py` converts per-target Mixscale tables (`--flip`, on by default, negates their
+  control-vs-perturbed log2FC):
+  ```bash
+  hub/venv/bin/python hub/converters/mixscale_to_viewer.py <folder of per-target tables> --reference <screen folder>
+  ```
   Raw integer counts are used when present (`layers["counts"]`, `raw.X`, `X`); otherwise values are shown as stored.
   A UMAP (+ Leiden clusters if there is no annotation) is computed when a single-cell dataset has no embedding; the
   viewer opens on an integrated UMAP when there is one (`umap_h`, `umap.harmony`, WNN, bridge, scVI …).

@@ -15,6 +15,21 @@ export interface Screen {
   reports?: { title: string; url: string; found: boolean }[];
   /** the dataset whose reports these are (a combined dataset's screen: the screen it came from), and whether you may change them */
   reportsOf?: string | null; reportsEditable?: boolean;
+  /** other analyses of the same screen (state/screen-links.json): the first is the screen's own (no base), the others
+   *  have their own data folder; switched with ?a=<id> */
+  analyses?: { id: string; label: string; note: string; method?: string; fdr?: number; stats?: Record<string, number>; base?: string }[];
+  /** gene programs each target changes, read from the screen's PerturbNMF program viewer, and that page (#program-N) */
+  programs?: { url: string; viewer: string | null };
+}
+
+/** programs.json: the program viewer's programs and their significant regulators (hub/server.py report_programs) */
+export interface ProgramEffects {
+  /** the report's adjusted P threshold, its conditions and title */
+  fdr: number | null; conditions: string[]; title: string;
+  /** names and categories from the report, or the short names of state/program-names/ */
+  programs: { id: number; name: string; category?: string; sentence?: string; annotations?: Record<string, string> }[];
+  /** per target: [program, log2FC, -log10 FDR, condition index], strongest first */
+  targets: Record<string, [number, number, number, number][]>;
 }
 
 /** One enhancer–gene test (TAP-seq). p values as -log10. */

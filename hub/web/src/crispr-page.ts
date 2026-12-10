@@ -5,7 +5,7 @@
   import { mountManager } from './manager';
   import { bindShared, sharedButton } from './shared';
   import { openReportsDialog } from './reports-dialog';
-  import { canvasGenome, canvasURL, enhancerArcTracks, geneLinks, region, listScreens, loadTests, PerturbSeq, SIGNIFICANT, type Screen, type Test } from './crispr/data';
+  import { canvasGenome, canvasURL, enhancerArcTracks, geneLinks, region, listScreens, loadTests, PerturbSeq, SIGNIFICANT, type ProgramEffects, type Screen, type Test } from './crispr/data';
   import { Scatter } from './crispr/plots';
   import { listProjects, type Project } from './spatial/data';
 
@@ -16,6 +16,8 @@
   const plotA = new Scatter($<HTMLCanvasElement>('plot-a'), $('tip-a'));
   const plotB = new Scatter($<HTMLCanvasElement>('plot-b'), $('tip-b'));
   let screen: Screen;
+  /** the analysis shown, when the screen has several (?a=<id>; '' = the screen's own) */
+  let analysis: NonNullable<Screen['analyses']>[number] | undefined;
   let singleCell: Project[] = [];
   const screenId = decodeURIComponent(location.pathname.split('/')[2] ?? '') || (params.get('s') ?? '');
   initChrome('crispr');
@@ -62,7 +64,7 @@
     }).map((o) => o.x);
   }
   /** file name base: the screen (and, in a combined dataset, the screen inside it) */
-  const fileBase = () => (screen.sample ? `${screen.id}_${screen.sample}` : screen.id);
+  const fileBase = () => [screen.id, screen.sample, analysis?.id].filter(Boolean).join('_');
   const save = (text: string, name: string) => {
     const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type: 'text/csv' })), download: name });
     a.click();
@@ -167,6 +169,9 @@
 
   async function perturbseq() {
     const ps = await new PerturbSeq(screen.base).load();
+    const progData: Promise<ProgramEffects | null> = screen.programs
+      ? fetch(screen.programs.url).then((r) => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null);
+    const progSort: Sort = { key: 'fdr', desc: false };
     const T = ps.targets, deg = (i: number) => T[i].up + T[i].down;
     let order: number[] = [], current = Math.max(0, T.findIndex((t) => t.name === params.get('t')));
     // the target list starts with the targets that change the most genes; the affected-gene table with the lowest FDR
@@ -236,6 +241,8 @@
         gene: (k) => ps.genes[e.index[k]], lfc: (k) => e.log2fc[k], fdr: (k) => -e.nlog10padj[k],
       };
       sig = sortBy(sig, degValue[degSort.key], degSort.desc);
+      const programs = screen.programs ? programsOf(t.name, await progData) : '';
+      if (T[current] !== t) return;
       const kd = t.knockdown;
       $('detail').innerHTML = `<h3>${esc(t.name)}</h3>
         <p class="muted">guides at <span class="mono">${esc(t.chrom)}:${(t.start + 1).toLocaleString()}-${t.end.toLocaleString()}</span> · ${t.guides} guides ·
@@ -246,7 +253,10 @@
         ${sig.length ? `<div class="cx-table cx-table--short"><table class="table" data-deg><thead><tr>${th('Gene', 'gene', degSort, 'Sort by gene')}${
           th('log2FC', 'lfc', degSort, 'Sort by log2 fold change')}${th('FDR', 'fdr', degSort, 'Sort by FDR')}</tr></thead><tbody>
           ${sig.slice(0, 200).map((k) => `<tr data-g="${esc(ps.genes[e.index[k]])}"><td><b>${esc(ps.genes[e.index[k]])}</b></td><td>${lfc(e.log2fc[k])}</td><td>${p10(e.nlog10padj[k])}</td></tr>`).join('')}
-          </tbody></table></div>` : '<p class="muted">None at FDR < 0.1.</p>'}`;
+          </tbody></table></div>` : '<p class="muted">None at FDR < 0.1.</p>'}${programs}`;
+      $('detail').querySelector('[data-programs]')?.addEventListener('click', (ev) => {
+        if (resort(ev, progSort, { lfc: false })) renderTarget();
+      });
       $('detail').querySelector<HTMLElement>('[data-csv]')!.onclick = () => {
         const ids = ps.geneIds.length > 0;
         save(csv(['gene', ...(ids ? ['gene_id'] : []), 'log2fc', 'p_value', 'adj_p_value', 'significant'], Array.from({ length: e.index.length }, (_, k) =>
@@ -258,6 +268,34 @@
         const g = (ev.target as HTMLElement).closest<HTMLElement>('tr[data-g]')?.dataset.g;
         if (g) lookupGene(g);
       });
+    }
+
+    /** The PerturbNMF gene programs a target changes, each linked to its page in the program explorer. */
+    function programsOf(target: string, data: ProgramEffects | null) {
+      if (!data) return '<h4>Gene programs changed</h4><p class="muted">Program results could not be loaded.</p>';
+      const K = data.programs.length, byId = new Map(data.programs.map((p) => [p.id, p]));
+      const multi = data.conditions.length > 1, fdr = data.fdr ?? 0.05;
+      const head = `<h4>Gene programs changed <span class="muted">· PerturbNMF (K = ${K})${data.title ? `, ${esc(data.title)}` : ''} · significant in the program explorer (FDR < ${fdr})</span></h4>`;
+      let rows = data.targets[target] ?? [];
+      if (!rows.length) return `${head}<p class="muted">No program changes at FDR < ${fdr}.</p>`;
+      const value: Record<string, (r: [number, number, number, number]) => number | string> = {
+        name: (r) => byId.get(r[0])?.name ?? '', lfc: (r) => r[1], fdr: (r) => -r[2],
+      };
+      rows = sortBy(rows, value[progSort.key], progSort.desc);
+      const max = Math.max(...rows.map((r) => Math.abs(r[1])), 0.01);
+      const viewer = screen.programs?.viewer;
+      return `${head}<p class="muted">${new Set(rows.map((r) => r[0])).size} of ${K} programs${viewer ? ' · click a program to open it in the program explorer' : ''}</p>
+        <div class="cx-table cx-table--short"><table class="table cx-bars cx-programs" data-programs><thead><tr>${th('Program', 'name', progSort, 'Sort by program name')}
+          <th></th>${th('log2FC', 'lfc', progSort, 'Sort by the effect on program usage (log2 fold change)')}${th('FDR', 'fdr', progSort, 'Sort by FDR')}</tr></thead><tbody>${rows.map(([id, v, nlog, c]) => {
+          const p = byId.get(id), w = (Math.abs(v) / max) * 50;
+          const tip = [`Program ${id}`, p?.category, ...Object.entries(p?.annotations ?? {}).map(([k, a]) => `${k}: ${a}`),
+            p?.annotations ? '' : p?.sentence].filter(Boolean).join('\n');
+          const name = `<span class="pid">P${id}</span>${esc(p?.name ?? `Program ${id}`)}`;
+          return `<tr><td class="pname" title="${esc(tip)}">${viewer ? `<a href="${esc(`${viewer}#program-${id}`)}" target="_blank" rel="noopener">${name} ↗</a>` : name}
+              ${p?.category || multi ? `<small>${[multi ? data.conditions[c] : '', p?.category].filter(Boolean).map(esc).join(' · ')}</small>` : ''}</td>
+            <td class="cx-bar"><span style="${v < 0 ? `right:50%;width:${w}%` : `left:50%;width:${w}%`};background:${v < 0 ? C.down : C.up}"></span></td>
+            <td>${lfc(v)}</td><td>${p10(nlog)}</td></tr>`;
+        }).join('')}</tbody></table></div>`;
     }
 
     async function lookupGene(gene: string) {
@@ -278,7 +316,7 @@
         <table class="table cx-bars"><tbody>${Array.from({ length: top }, (_, k) => {
           const t = T[e.index[k]], v = e.log2fc[k], sigk = e.nlog10padj[k] >= SIGNIFICANT, w = (Math.abs(v) / max) * 50;
           return `<tr data-t="${e.index[k]}"><td><b>${esc(t.name)}</b></td>
-            <td class="bar"><span style="${v < 0 ? `right:50%;width:${w}%` : `left:50%;width:${w}%`};background:${sigk ? (v < 0 ? C.down : C.up) : C.ns}"></span></td>
+            <td class="cx-bar"><span style="${v < 0 ? `right:50%;width:${w}%` : `left:50%;width:${w}%`};background:${sigk ? (v < 0 ? C.down : C.up) : C.ns}"></span></td>
             <td>${lfc(v)}</td><td>${p10(e.nlog10padj[k])}</td></tr>`;
         }).join('')}</tbody></table>`;
       box.querySelector<HTMLElement>('[data-csv-gene]')!.onclick = () => save(csv(['target', 'log2fc', 'p_value', 'adj_p_value', 'significant'],
@@ -356,6 +394,22 @@
       }),
     ].join('');
     $<HTMLSelectElement>('screen').onchange = (e) => { location.href = (e.target as HTMLSelectElement).value; };
+    // other analyses of the same screen (SCEPTRE / Mixscale …): a switch in the header; the page reloads with ?a=
+    const analyses = screen.analyses ?? [];
+    if (analyses.length > 1) {
+      analysis = analyses.find((a) => a.id === (params.get('a') ?? '')) ?? analyses[0];
+      if (analysis.base) screen.base = analysis.base;
+      if (analysis.method) screen.method = analysis.method;
+      $('analyses').hidden = false;
+      $('analyses').innerHTML = `<span class="muted">Analysis</span>${analyses.map((a) =>
+        `<button type="button" class="cx-seg${a === analysis ? ' on' : ''}" data-a="${esc(a.id)}" aria-pressed="${a === analysis}" title="${esc(a.note)}">${esc(a.label)}</button>`).join('')}`;
+      $('analyses').onclick = (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-a]');
+        if (!b || b.dataset.a === analysis!.id) return;
+        b.dataset.a ? params.set('a', b.dataset.a) : params.delete('a');
+        location.search = params.toString();
+      };
+    }
     $('facts').textContent = [screen.species, screen.cell, screen.assembly, screen.method].filter(Boolean).join(' · ');
     // the screen's interactive reports (PerturbNMF gene program explorer …), each opened as its own page; the
     // screen's owner locates and manages them (reports-dialog.ts)
@@ -376,7 +430,8 @@
     };
     showReports(screen);
     $('source').innerHTML = `${screen.group ? `<b>${esc(screen.group)}</b>${screen.groupDescription ? ` — ${esc(screen.groupDescription)}` : ''}<br>` : ''}${esc(screen.description ?? '')}${screen.citation ? ` <em>${esc(screen.citation)}</em>.` : ''}
-      Data: ${(screen.sources ?? []).map((s) => s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">IGVF ${esc(s.accession)}</a>` : `<span class="mono">${esc(s.path ?? s.accession)}</span>`).join(', ')}`;
+      Data: ${(screen.sources ?? []).map((s) => s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">IGVF ${esc(s.accession)}</a>` : `<span class="mono">${esc(s.path ?? s.accession)}</span>`).join(', ')}
+      ${analysis?.note ? `<br><b>${esc(analysis.label)}:</b> ${esc(analysis.note)}` : ''}`;
     document.title = `${screen.title} · Perturb viewer · Omics Canvas`;
     $('msg').hidden = true;
     try { await (screen.kind === 'enhancer' ? enhancer() : perturbseq()); } catch (e) { fail(esc((e as Error).message)); }

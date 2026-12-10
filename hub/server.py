@@ -38,6 +38,7 @@ import detect  # noqa: E402
 import expression  # noqa: E402
 import numpy as np  # noqa: E402
 import module_score  # noqa: E402
+import program_reports  # noqa: E402
 
 CONFIG = json.loads((HERE / 'config.json').read_text())
 ROOTS = [dict(label=r['label'], path=os.path.normpath(r['path'])) for r in CONFIG['roots']]
@@ -1289,6 +1290,7 @@ def projects(kind: str, request: Request, include: str = ''):
                             # reports belong to the screen the sample comes from; its owner manages them
                             'reportsOf': src.get('id') if src.get('layout') == 'screen' else None,
                             'reportsEditable': bool(src) and own(src, ws) and src.get('layout') == 'screen',
+                            **screen_extras(d['id'], sl['id'], sl['root'], src.get('source')),
                             'slides': [], 'downloads': []})
             continue
         if d['layout'] == 'screen':
@@ -1307,7 +1309,8 @@ def projects(kind: str, request: Request, include: str = ''):
             if d.get('description'):  # edited in the hub (starts as project.json's)
                 extra['description'] = d['description']
         if d['layout'] == 'screen':
-            extra.update(reports=report_links(d['root'], d.get('source')), reportsOf=d['id'], reportsEditable=own(d, ws))
+            extra.update(reports=report_links(d['root'], d.get('source')), reportsOf=d['id'], reportsEditable=own(d, ws),
+                         **screen_extras(d['id'], None, d['root'], d.get('source')))
         out.append({**extra, 'id': d['id'], 'title': d['title'], 'url': view_url(d), 'base': base, 'arcs': f'/hub/api/arcs/{d["id"]}', 'mine': own(d, ws),
                     'ownerName': d.get('ownerName'),
                     'technology': extra.get('technology') or d.get('technology'), 'species': extra.get('species') or d.get('species'),
@@ -1839,6 +1842,129 @@ async def expression_distribution(id_: str, request: Request):
     return {'label': label, 'sample': s['id'], 'cells': int(len(rows)), **info, **cinfo, **out}
 
 
+# --------------------------------------------------------------- screen links (other analyses, gene programs)
+# Gene programs: a screen whose reports (added or found, see above) include a PerturbNMF program viewer
+# (program_viewer.html, with `const PROGRAMS` / `const META` in the page) shows under each target the programs it
+# changes, read from the report itself (each program's regulator volcano: META.regulator_names, log2FC x 100,
+# -log10 adjusted p x 100 and the report's own significance flag), each linked to the program's page (#program-N).
+#
+# state/screen-links.json, keyed by a screen's data folder like reports.json (so every workspace and combined dataset
+# with the screen sees it; edited by hand, read again when it changes), adds other analyses of the same targets and
+# short program names:
+#   {"<screen folder>": {"label": "SCEPTRE · IGVF", "note": "…",          the screen's own analysis
+#                        "analyses": [{"id": "mixscale", "label": "Mixscale", "root": "<screen folder>", "note": "…"}],
+#                        "programs": {"names": "<program-names.json>"}}}
+# Analyses are screen folders (hub/converters/mixscale_to_viewer.py), switched in the viewer's header. A names file
+# is {"programs": [{"id", "name", "category", "annotations": {…}}]}; without one the report's own labels are used.
+
+_links = {'mtime': None, 'data': {}}
+_program_cache = {}  # report path -> (mtime, parsed programs or None)
+
+
+def screen_links():
+    path = STATE / 'screen-links.json'
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return {}
+    if mtime != _links['mtime']:
+        _links.update(mtime=mtime, data=_load('screen-links.json', {}))
+    return _links['data']
+
+
+def report_programs(path):
+    """program_reports.parse(path), cached until the file changes (None for a page that is not a program viewer)."""
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return None
+    hit = _program_cache.get(path)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    try:
+        out = program_reports.parse(path)
+    except Exception as e:  # a page that only looks like one
+        print(f'program viewer {path}: {e}', flush=True)
+        out = None
+    _program_cache[path] = (mtime, out)
+    return out
+
+
+def screen_program_report(root, source):
+    """The first of a screen's reports that is a PerturbNMF program viewer: (path, url) or None."""
+    for r in report_list(root, source):
+        if report_programs(r['path']):
+            return r['path'], f'/hub/api/reports/{report_id(r["path"])}/{quote(Path(r["path"]).name)}'
+    return None
+
+
+def screen_extras(id_, sample, root, source):
+    """The analyses and gene programs of a screen folder, as the viewer reads them (empty when none)."""
+    e = screen_links().get(str(root))
+    e = e if isinstance(e, dict) else {}
+    base = f'/hub/api/screen-links/{id_}/{sample or "_"}'
+    out = {}
+    others = []
+    for a in e.get('analyses') or []:
+        try:
+            pj = json.loads((Path(a['root']) / 'project.json').read_text())
+        except Exception:
+            continue
+        others.append(dict(id=a['id'], label=a.get('label') or a['id'], note=a.get('note') or '', method=pj.get('method') or '',
+                           fdr=pj.get('fdr'), stats=pj.get('stats'), base=f'{base}/{quote(a["id"])}'))
+    if others:
+        out['analyses'] = [dict(id='', label=e.get('label') or 'Default', note=e.get('note') or ''), *others]
+    found = screen_program_report(root, source)
+    if found:
+        out['programs'] = dict(url=f'{base}/programs.json', viewer=found[1])
+    return out
+
+
+def screen_programs(root, source):
+    """programs.json of a screen: its program viewer's programs and regulators, with the names file's short names."""
+    found = screen_program_report(root, source)
+    if not found:
+        return None
+    data = dict(report_programs(found[0]))
+    names_file = ((screen_links().get(str(root)) or {}).get('programs') or {}).get('names')
+    if names_file:
+        try:
+            named = {int(p['id']): p for p in json.loads(Path(names_file).read_text())['programs']}
+        except Exception:
+            named = {}
+        data['programs'] = [dict(p, **{k: named[p['id']][k] for k in ('name', 'category', 'annotations') if named.get(p['id'], {}).get(k)})
+                            for p in data['programs']]
+    return data
+
+
+@app.get('/hub/api/screen-links/{id_}/{sample}/{rest:path}')
+def screen_link_file(id_: str, sample: str, rest: str, request: Request):
+    """programs.json, or a file of another analysis's folder (/<analysis id>/<file>), of a screen; open like /hub/api/data/."""
+    d = dataset(id_)
+    if sample == '_':
+        root, source = d['root'], d.get('source')
+    else:
+        sl = next((x for x in d['slides'] if x.get('root') and x['id'] == sample), None)
+        if not sl:
+            raise HTTPException(404, f'no sample {sample}')
+        root, source = sl['root'], (registry_get(sl.get('fromDataset')) or {}).get('source')
+    if rest == 'programs.json':
+        data = screen_programs(root, source)
+        if not data:
+            raise HTTPException(404, 'no program viewer among the screen\'s reports')
+        return JSONResponse(data, headers={'cache-control': 'private, max-age=60'})
+    e = screen_links().get(str(root)) or {}
+    aid, _, rel = rest.partition('/')
+    a = next((x for x in e.get('analyses') or [] if x.get('id') == aid), None)
+    rel = posixpath.normpath(rel or '.')
+    if not a or rel.startswith(('..', '/')) or '/' in rel:
+        raise HTTPException(404, 'no such file')
+    p = Path(a['root']) / rel
+    if not p.is_file():
+        raise HTTPException(404, f'{rel} not found')
+    return serve_range(p, request)
+
+
 @app.get('/hub/api/data/{id_}/{rest:path}')
 def data(id_: str, rest: str, request: Request):
     d = dataset(id_)
@@ -1856,6 +1982,11 @@ def data(id_: str, rest: str, request: Request):
         p = Path(d['root']) / rel
     if not p.is_file():
         raise HTTPException(404, f'{rel} not found')
+    return serve_range(p, request)
+
+
+def serve_range(p: Path, request: Request):
+    """A data file, whole or the byte range asked for (the viewers read Perturb-seq blocks by range)."""
     size = p.stat().st_size
     headers = {'accept-ranges': 'bytes', 'cache-control': 'private, max-age=300'}
     m = RANGE.fullmatch(request.headers.get('range', '').strip())

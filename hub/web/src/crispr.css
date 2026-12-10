@@ -4,6 +4,13 @@
   .cx-head .back { font-size: .9rem; color: var(--ink-2); text-decoration: none; }
   .cx-head select { width: auto; min-width: 320px; font-weight: 600; }
   .cx-facts { margin: 0; font-size: .85rem; color: var(--muted); }
+  .cx-analysis { display: inline-flex; align-items: center; font-size: .82rem; }
+  .cx-analysis > .muted { margin-right: 8px; }
+  .cx-seg { font: inherit; font-weight: 600; padding: 5px 12px; cursor: pointer; color: var(--ink-2); background: var(--white); border: 1px solid var(--line); margin-left: -1px; }
+  .cx-seg:first-of-type { border-radius: 6px 0 0 6px; margin-left: 0; }
+  .cx-seg:last-of-type { border-radius: 0 6px 6px 0; }
+  .cx-seg:hover { color: var(--ink); }
+  .cx-seg.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); position: relative; }
   .cx-reports { display: inline-flex; flex-wrap: wrap; gap: 6px; }
   .cx-reports .btn { max-width: 360px; }
   .cx-reports .btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -42,8 +49,14 @@
   .cx-detail .table td { padding: 6px 10px; }
   .btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
   .cx-bars tbody tr { cursor: pointer; }
-  .cx-bars td.bar { position: relative; width: 45%; }
-  .cx-bars td.bar span { position: absolute; top: 30%; height: 40%; border-radius: 2px; }
-  .cx-bars td.bar::before { content: ''; position: absolute; left: 50%; top: 15%; bottom: 15%; border-left: 1px solid var(--line); }
+  .cx-bars td.cx-bar { position: relative; width: 45%; }
+  .cx-bars td.cx-bar span { position: absolute; top: 30%; height: 40%; border-radius: 2px; }
+  .cx-bars td.cx-bar::before { content: ''; position: absolute; left: 50%; top: 15%; bottom: 15%; border-left: 1px solid var(--line); }
+  .cx-programs td.pname { width: 46%; }
+  .cx-programs td.pname a { color: var(--ink); text-decoration: none; font-weight: 600; }
+  .cx-programs td.pname a:hover { color: var(--terra); }
+  .cx-programs td.pname small { display: block; color: var(--muted); font-size: .74rem; font-weight: 400; }
+  .cx-programs .pid { display: inline-block; min-width: 2.6em; color: var(--muted); font-family: var(--font-mono); font-size: .76rem; }
+  .cx-programs td:nth-child(n + 3) { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .cx-msg { position: absolute; inset: 120px 0 auto; text-align: center; color: var(--ink-2); }
   @media (max-width: 960px) { .cx-body { grid-template-columns: 1fr; } .cx-table { max-height: 320px; } }

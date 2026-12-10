@@ -317,6 +317,15 @@ is none) or **Reports…** on the CRISPR datasets page: browse to the HTML file,
 - **Find a gene** shows which perturbations change that gene. CSV downloads: **Export table (CSV)** (the targets
   shown, with knockdown and affected-gene counts), **Download all … results (CSV)** under a target (its effect on every
   readout gene) and under a gene (every perturbation's effect on it).
+- Click a column name to sort the target list, the affected genes or the gene programs; click it again to reverse.
+- **Analysis** in the header (when a screen has more than one): the 971-gene HCASMC screen shows the SCEPTRE results
+  released on IGVF (**SCEPTRE · IGVF**) or the lab's **Mixscale** re-analysis of the same cells (10,423 readout genes;
+  log2FC is perturbed vs non-targeting cells). The page reloads with the same target and gene (`?a=mixscale`).
+- **Gene programs changed** under a target, for every screen with a PerturbNMF program explorer among its reports: the
+  programs whose usage the target changes, as the explorer counts them (its significant regulators: FDR < 0.05 and
+  |log2FC| > 0.05), with log2FC and FDR. Names come from the explorer, or short names from the lab's program
+  annotations for the 971-gene screen (hover for the category and the full annotations). Click a program to open its
+  page in the program explorer.
 
 ## 6. Shared data
 
