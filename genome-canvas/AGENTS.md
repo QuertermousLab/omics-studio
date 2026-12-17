@@ -100,6 +100,20 @@ the web app: plain HTML, CSS and ES modules.
 - **GREAT** is its own module, `../great/` (its own server, `vizhub-great.service`, at `/great/`); Genome Canvas only
   links to it (button and track menu, shown when `/great/api/health` answers). See `../great/AGENTS.md`.
 
+- **`/data/` serves an allow-list** (since 2026-12-16; before, any signed-in user could read the sign-in database and
+  server settings through it). `servable_data_file` in `server.py` serves a file only when its name or its symlink
+  target's name ends in one of `TRACK_SUFFIXES`, `INDEX_SUFFIXES` or `REGION_TABLE_SUFFIXES` (any case), and refuses,
+  for the path and its symlink target alike, database names (`DATABASE_FILE`: `.sqlite`, `.sqlite3`, `.db`, their
+  `-wal` / `-shm` / `-journal`, also compressed), a dot-file or dot-folder below the data root (any dot part of a
+  target outside it) and anything in `private_state_paths()`: `STATE_DIR` (`.genomecanvas/`: sessions, profiles,
+  `workspaces.sqlite3`), `genomecanvas.config.json`, the checkout's `state/`, `deploy/site.env`, `hub/config.json`
+  and the sign-in folder (`OMICS_CANVAS_AUTH`). A refused file answers the same 404 ("Data file not found") as a
+  missing one; types outside `SAFE_DATA_CONTENT_TYPES` go out as `application/octet-stream`. LocusCompare uses the
+  same check. Add a new track or index format by extending the suffix lists, never by loosening the check; tests
+  `test_data_serves_every_track_index_and_region_table_format` and `test_data_refuses_…` in `tests/test_server.py`.
+  Still open, pending the user's decision: GREAT reads region tables through `/data/`, so any `.csv`, `.tsv`, `.txt`
+  (and their `.gz`), `.xls`, `.tab`, `.zip`, `.bz2` or `.gz` file under a data root stays readable by signed-in users.
+
 - **Track colors never change** in any theme (the user's firmest constraint).
   The only exception the user approved: in dark mode, neutral dark-gray
   features such as RefSeq genes `rgb(69,74,72)` draw light gray (`liftedFeature`

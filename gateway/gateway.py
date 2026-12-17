@@ -128,7 +128,7 @@ class Gateway(BaseHTTPRequestHandler):
         headers.append(("X-Forwarded-Server", self.server.server_name_))
         for k, v in extra.items():
             headers.append((k, v))
-        # WebSocket upgrades go to JupyterLab only (as apache.conf.in) and only as a plain GET handshake; anywhere else
+        # WebSocket upgrades go to JupyterLab only (apache.conf.in's rewrite still matches any path: see AGENTS.md) and only as a plain GET handshake; anywhere else
         # Upgrade is dropped (a hop-by-hop header) and the request is proxied like any other
         if (jupyter and self.command == "GET" and (self.headers.get("Upgrade") or "").lower() == "websocket"
                 and "Content-Length" not in self.headers and "Transfer-Encoding" not in self.headers):

@@ -31,9 +31,23 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
   never loads mod_http2, but the scan goes by the package version: reinstall Apache only at 2.4.71 or later and with
   the administrator's agreement. `VIZHUB_GATEWAY=auto` then runs
   `gateway/gateway.py` (Python, the same routes as `apache.conf.in`, keep both in step). It must keep adding
-  X-Forwarded-For: the backends treat requests from 127.0.0.1 without it as their own internal calls. The lab
-  dashboard (User-Agent `LabDashboard`, 10.130.73.73) checks the site every few seconds and is left out of the access
-  log (`QUIET_AGENTS` in gateway.py, `SetEnvIf … quiet` in apache.conf.in; the user's wish, 2026-11-16).
+  X-Forwarded-For: the backends treat requests from 127.0.0.1 without it as their own internal calls, so anything that
+  lets a client's bytes reach a backend unparsed is a sign-in bypass (two such holes were closed on 2026-12-16/17).
+  The WebSocket tunnel (`tunnel`) is for the JupyterLab catch-all route only, only for a GET with `Upgrade: websocket`
+  and no Content-Length / Transfer-Encoding, and relays bytes only after JupyterLab answered 101 (any other answer is
+  relayed as one response, then closed); never tunnel another route. Open point: `apache.conf.in`'s Jupyter WebSocket
+  rewrite (`RewriteCond %{HTTP:Upgrade} =websocket` with `RewriteRule ^/(.*)$ ws://…`) still matches any path, not
+  only JupyterLab's, and was never tested (no Apache on THOR): limit it to the JupyterLab route before Apache is used
+  again. Bodies are framed strictly (`request_body`): Content-Length with Transfer-Encoding, differing or non-numeric
+  Content-Lengths, a Transfer-Encoding other than `chunked` or a bad chunk answer 400 and close the connection; a body
+  (also a GET's) is forwarded re-framed with the gateway's own length, and every backend request carries
+  `Connection: close` (one request per backend connection), so a body a backend leaves unread is never read as
+  another request. A client's X-Forwarded-Host, -Server, -Prefix and X-Remote-User are dropped (the gateway sets the
+  first three itself, -Prefix only for `/genome-canvas/`); a client's X-Forwarded-For is kept with the client's
+  address appended. Tests: `workbench/tests/test_gateway.py` (`python3 -B -m unittest discover -s tests` in
+  `workbench/`, CI's workbench job); keep them passing. The lab dashboard (User-Agent `LabDashboard`, 10.130.73.73)
+  checks the site every few seconds and is left out of the access log (`QUIET_AGENTS` in gateway.py,
+  `SetEnvIf … quiet` in apache.conf.in; the user's wish, 2026-11-16).
 - `auth/` (standard library, `auth/server.py` on 127.0.0.1:8895, `vizhub-auth.service`): sign-in (`/auth/`) and the admin
   page (`/admin/`); every backend checks the session cookie with `auth/sessions.py` while `VIZHUB_SIGN_IN=on`. See
   [auth/AGENTS.md](auth/AGENTS.md): never turn it off or open a route without the user's word.
