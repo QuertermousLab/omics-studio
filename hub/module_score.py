@@ -57,10 +57,11 @@ class Matrix:
         # per-cell totals for log-normalization (counts only)
         total = next((o for o in meta.get('obs', []) if o['key'] == (a.get('total') or 'total_counts')), None)
         self.totals = None
-        if total and not self.float:
-            dtype = {'uint8': '<u1', 'uint16': '<u2', 'float32': '<f4'}[total['dtype']]
-            self.totals = np.fromfile(folder / 'cells.bin', dtype=dtype, count=self.n, offset=total['offset']).astype(np.float64)
-            self.totals[self.totals <= 0] = 1
+        if not self.float:
+            self.totals = stored_totals(folder, total, self.n) if total else None
+            if self.totals is None:
+                self.totals = computed_totals(self)
+            self.totals[~(self.totals > 0)] = 1
 
     def lognorm(self, cells, values):
         """Seurat LogNormalize (scale 10,000) of one gene's values; stored float values stay as they are."""
@@ -83,6 +84,50 @@ class Matrix:
         cells = np.frombuffer(buf, '<u4', nnz)
         values = np.frombuffer(buf, '<f4' if self.float else '<u2', nnz, nnz * 4).astype(np.float32)
         return cells, values
+
+
+def stored_totals(folder, o, n):
+    """The per-cell totals column of cells.bin as numbers. Older conversions wrote a total with at most 50 distinct
+    whole values as a category column: its category names are the numbers (the codes are not). None when the column
+    cannot be read as numbers."""
+    dtype = {'uint8': '<u1', 'uint16': '<u2', 'float32': '<f4'}[o['dtype']]
+    values = np.fromfile(folder / 'cells.bin', dtype=dtype, count=n, offset=o['offset'])
+    if o.get('type') != 'category':
+        return values.astype(np.float64)
+    try:
+        names = np.array([np.nan if c == 'NA' else float(c) for c in o['categories']], np.float64)
+    except (TypeError, ValueError):
+        return None
+    codes = values.astype(np.int64)
+    if len(codes) and codes.max() >= len(names):
+        return None
+    return names[codes]
+
+
+_computed_totals = {}  # (expr.bin, stamp) -> per-cell totals of an assay converted without its total column
+
+
+def computed_totals(matrix):
+    """Per-cell totals summed from expr.bin, for an assay whose totals column is missing (older conversions left out a
+    total that was the same in every cell). The same as the converter's, but for counts it capped at 65,535."""
+    key = (str(matrix.bin), tuple(matrix.stamp))
+    hit = _computed_totals.get(key)
+    if hit is None:
+        hit = np.zeros(matrix.n, np.float64)
+        data = np.memmap(matrix.bin, dtype=np.uint8, mode='r') if matrix.bin.stat().st_size else None
+        cs, vs, held = [], [], 0
+        for g in range(len(matrix.index)):
+            cells, values = matrix.gene(g, data)
+            if len(cells):
+                cs.append(cells)
+                vs.append(values)
+                held += len(cells)
+            if held >= BLOCK_NNZ or (g == len(matrix.index) - 1 and cs):
+                hit += np.bincount(np.concatenate(cs), weights=np.concatenate(vs).astype(np.float64), minlength=matrix.n)[:matrix.n]
+                cs, vs, held = [], [], 0
+        del data
+        _computed_totals[key] = hit
+    return hit.copy()
 
 
 class Ranks:
@@ -150,12 +195,17 @@ def build(matrix: Matrix, out: Path, progress=lambda f: None):
         np.save(tmp / 'above.npy', (np.concatenate([p[3] for p in parts]) if parts else np.zeros(0)).astype(np.uint32))
         (tmp / 'ranks.json').write_text(json.dumps({'version': CACHE_VERSION, 'k': k, 'S': S, 'M': M, 'stamp': matrix.stamp,
                                                     'built': time.time()}))
+        # the old cache is moved aside, not deleted in place: on NFS a file still mapped by a reader is renamed to
+        # .nfsXXXX when deleted, so removing the folder fails (ENOTEMPTY) and would fail the build
+        old = out.parent / f'{out.name}.old-{secrets.token_hex(4)}'
         if out.exists():
-            shutil.rmtree(out)
+            out.rename(old)
         tmp.rename(out)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+    for stale in out.parent.glob(f'{out.name}.old-*'):  # this one and any left by earlier builds; what is held stays
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 def score(matrix: Matrix, ranks: Ranks, genes):
@@ -206,11 +256,26 @@ def seurat_score(matrix: Matrix, ranks: Ranks, genes, nbin=24, ctrl=100, seed=1)
 QUOTES = re.compile(r"[\"'`‘’“”«»\[\](){}<>]")
 
 
-def parse_genes(text):
+def parse_genes(text, names=None):
     """Gene names from pasted text: spaces, new lines, commas, semicolons or tabs between them; quotes and brackets
-    removed; each name once."""
+    removed; each name once. With the matrix's feature `names`, the whole text, or an item between commas, semicolons,
+    tabs or new lines, that is exactly a feature name is kept whole: names with spaces or brackets such as
+    "PDE8B (ENSG00000113231)" (a symbol two genes share) or "T-cell (CD4)"."""
+    text = str(text or '')
+    if names is not None:
+        exact = names if isinstance(names, (set, frozenset, dict)) else set(names)
+        if text.strip() in exact:
+            return [text.strip()]
+        seen, out = set(), []
+        for item in re.split(r'[\r\n,;\t]+', text):
+            item = item.strip()
+            for token in [item] if item in exact else parse_genes(item):
+                if token and token.lower() not in seen:
+                    seen.add(token.lower())
+                    out.append(token)
+        return out
     seen, out = set(), []
-    for token in re.split(r"[\s,;|]+", QUOTES.sub(' ', str(text or ''))):
+    for token in re.split(r"[\s,;|]+", QUOTES.sub(' ', text)):
         token = token.strip('.:')
         if token and token.lower() not in seen:
             seen.add(token.lower())
@@ -274,6 +339,7 @@ class ModuleScores:
             r = self.loaded.get(key)
             if r and r.stamp == matrix.stamp:
                 return r
+            self.loaded.pop(key, None)  # out of date: let go of its memory maps before the cache is built again
             if (out / 'ranks.json').is_file():
                 try:
                     r = Ranks(out)
@@ -282,8 +348,7 @@ class ModuleScores:
                         return r
                 except (OSError, ValueError, KeyError):
                     pass
-            state = self.building.get(key)
-            if state and not state.get('error'):
+            if self.building.get(key):  # being built, or failed: its error is shown once (take_error), then built again
                 return None
             self.building[key] = {'progress': 0.0, 'started': time.time()}
 
@@ -300,6 +365,17 @@ class ModuleScores:
 
     def status(self, folder, matrix):
         return self.building.get(self.cache_key(folder, matrix)) or {'progress': 0.0}
+
+    def take_error(self, folder, matrix):
+        """The error of a failed build, once: forgotten here, so that the next request (the page stops polling when it
+        shows the error) starts the build again. None while it builds or when it has not failed."""
+        key = self.cache_key(folder, matrix)
+        with self.lock:
+            state = self.building.get(key)
+            if state and state.get('error'):
+                del self.building[key]
+                return state['error']
+        return None
 
     # saved scores: <saved_dir>/<folder key>/index.json + <id>.f32
 

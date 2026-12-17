@@ -112,7 +112,13 @@ def select(cells: Cells, indices=None, ids=None, mask=None, where=None):
             raise Problem(f'The mask has {len(bits)} bits for {cells.n} cells')
         keep &= bits.astype(bool)
     if indices is not None and as_list(indices):
-        idx = np.asarray([int(i) for i in as_list(indices)], np.int64)
+        numbers = []  # a list, or text with commas or spaces between the numbers (indices=0,1,2)
+        for i in as_list(indices):
+            numbers += [t for t in re.split(r'[\s,;]+', i) if t] if isinstance(i, str) else [i]
+        try:
+            idx = np.asarray([int(i) for i in numbers], np.int64)
+        except (TypeError, ValueError, OverflowError):
+            raise Problem('indices are cell numbers (0, 1, 2, …), as a list or separated by commas')
         if len(idx) and (idx.min() < 0 or idx.max() >= cells.n):
             raise Problem(f'Cell numbers run from 0 to {cells.n - 1}')
         m = np.zeros(cells.n, bool)
@@ -160,7 +166,7 @@ def select(cells: Cells, indices=None, ids=None, mask=None, where=None):
 
 def genes_of(matrix, genes, limit=None):
     """Feature numbers for the names asked (all features when none), and what was matched."""
-    wanted = module_score.parse_genes(' '.join(map(str, genes)) if isinstance(genes, (list, tuple)) else genes)
+    wanted = module_score.parse_genes('\n'.join(map(str, genes)) if isinstance(genes, (list, tuple)) else genes, matrix.names)
     if not wanted:
         return list(range(len(matrix.names))), {'given': 0, 'used': len(matrix.names), 'converted': {}, 'missing': []}
     if limit and len(wanted) > limit:
@@ -298,10 +304,14 @@ def market_zip(matrix, cells, genes, rows, value, meta=(), folder='matrix'):
     pos[rows] = np.arange(len(rows))
     cols = [cells.spec(m) for m in meta]
 
+    # every cell's counts: the header's number of entries is taken from expr.idx, so values stored as 0 (if any) are
+    # written too (valid Matrix Market) instead of reading the matrix twice to count the others
+    whole = len(rows) == matrix.n and value == 'counts'
+
     def nonzero(g):
         cells_, values = gene_values(matrix, g, value)
         r = pos[cells_]
-        k = (r >= 0) & (values != 0)
+        k = (r >= 0) if whole else (r >= 0) & (values != 0)
         return r[k], np.asarray(values)[k]
 
     def chunks():
@@ -325,7 +335,7 @@ def market_zip(matrix, cells, genes, rows, value, meta=(), folder='matrix'):
                                         for j, i in enumerate(part)).encode())
                         yield sink.take()
             # the header needs the number of entries: counted first when only some cells are asked for
-            if len(rows) == matrix.n and value == 'counts':
+            if whole:
                 nnz = int(sum(int(matrix.index[g, 1]) for g in genes))
             else:
                 nnz = sum(len(nonzero(g)[0]) for g in genes)

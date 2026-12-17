@@ -163,7 +163,7 @@ def inspect_folder(d: Path):
     items = []
     try:
         children = sorted(c for c in d.iterdir() if os.path.isdir(c) and not c.name.startswith('.'))
-    except PermissionError:
+    except OSError:  # gone (deleted, moved) or unreadable: nothing to list
         children = []
     for c in children[:500]:
         if _is_slide(c):

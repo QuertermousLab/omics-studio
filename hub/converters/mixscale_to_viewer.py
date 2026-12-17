@@ -73,7 +73,13 @@ def convert(src: Path, out: Path, reference: Path | None = None, flip: bool = Tr
     gene_ix = {g: i for i, g in enumerate(genes)}
     t_ix = np.asarray(t_ix, np.int64)
     g_ix = np.fromiter((gene_ix[g] for g in genes_of), np.int64, len(genes_of))
-    lfc, q = np.asarray(lfc), np.asarray(q)
+    lfc, q = np.asarray(lfc, dtype=np.float64), np.asarray(q)
+    inf = np.isinf(lfc)
+    if inf.any():  # JSON has no Infinity (the knockdowns in targets.json): the largest finite change, with its sign
+        finite = np.abs(lfc[np.isfinite(lfc)])
+        cap = float(finite.max()) if finite.size else 10.0
+        lfc = np.where(inf, np.sign(lfc) * cap, lfc)
+        print(f'  {int(inf.sum()):,} log2FC values are infinite: written as ±{cap:.4g}, the largest finite change')
     lp, lq = nlog10(p), nlog10(q)
     sig = np.nan_to_num(q, nan=1.0) < FDR
 
@@ -105,7 +111,7 @@ def convert(src: Path, out: Path, reference: Path | None = None, flip: bool = Tr
     blocks(g_ix, t_ix, len(genes), 'bygene')
     gene_ids = [ref_gene_id.get(g, '') for g in genes]
     (out / 'targets.json').write_text(json.dumps(dict(genes=genes, targets=targets, **({'geneIds': gene_ids} if any(gene_ids) else {})),
-                                                 separators=(',', ':')))
+                                                 separators=(',', ':'), allow_nan=False))
     stats = dict(targets=len(names), genes=len(genes), tested=len(t_ix), significant=int(sig.sum()))
     keep = {k: ref_project[k] for k in ('species', 'assembly', 'cell') if k in ref_project}
     (out / 'project.json').write_text(json.dumps(dict(

@@ -368,9 +368,9 @@ def write_slide(adata, out: Path, a, *, spatial_xy=None, groups=None, technology
     labels = {**AUTHOR_LABELS, **dict(spec.split('=', 1) for spec in a.label)}
     cols = Columns(n)
     cols.raw(pos)
-    cols.add('total_counts', total, 'Total counts', hidden=True)
+    cols.add('total_counts', total, 'Total counts', hidden=True, number=True)
     for tkey, t in extra_totals:
-        cols.add(tkey, t, f'Total counts ({tkey.split("__", 1)[1]})', hidden=True)
+        cols.add(tkey, t, f'Total counts ({tkey.split("__", 1)[1]})', hidden=True, number=True)
     obs = adata.obs
     order = [c for c in CXG_LABELS if c in obs] + [c for c in obs.columns if c not in CXG_LABELS]
     groups = groups or {}
@@ -587,6 +587,28 @@ def distinct_sections(d: Path, images):
     return [i for i in images if i in kept]  # keep the object's order
 
 
+def read_rds_meta(path: Path, types: dict):
+    """meta.csv of rds_export.R (write.csv, NA written as an empty field) -> DataFrame indexed by cell. Factor and
+    character columns are read as the text written ("01" stays "01", "None" and "NA" are values, a factor with levels
+    "0", "1" is not turned into numbers), with only an empty field as missing; logical columns become True / False;
+    numeric columns are parsed as numbers as before."""
+    text = [c for c, t in types.items() if t.get('type') in ('factor', 'character', 'logical')]
+    as_text = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[''], usecols=lambda c: c == 'cell' or c in text,
+                          low_memory=False).set_index('cell')
+    meta = pd.read_csv(path, dtype={'cell': str, **{c: str for c in text}}, keep_default_na=True, low_memory=False).set_index('cell')
+    for col, t in types.items():
+        if col not in meta:
+            continue
+        if t.get('type') == 'factor':
+            levels = [str(v) for v in t.get('levels') or []]
+            meta[col] = pd.Categorical(as_text[col].astype(object).where(as_text[col].notna(), None), categories=levels)
+        elif t.get('type') == 'character':
+            meta[col] = as_text[col].astype(object).where(as_text[col].notna(), None)
+        elif t.get('type') == 'logical':
+            meta[col] = as_text[col].map({'TRUE': True, 'FALSE': False}).astype(object).where(as_text[col].notna(), None)
+    return meta
+
+
 def read_rds_export(d: Path, a):
     """The files written by rds_export.R -> (AnnData, spatial xy or None, technology, annotation groups)."""
     import anndata as ad
@@ -600,15 +622,7 @@ def read_rds_export(d: Path, a):
     X = sp.csr_matrix((x.astype(np.float32 if not m['integer'] else np.float64), i, p), shape=(m['nCells'], m['nGenes']))
     genes = (d / 'genes.txt').read_text().splitlines()
     cells = (d / 'cells.txt').read_text().splitlines()
-    meta = pd.read_csv(d / 'meta.csv', dtype={'cell': str}, keep_default_na=True, low_memory=False).set_index('cell')
-    for col, t in (info.get('meta') or {}).items():
-        if col not in meta:
-            continue
-        if t.get('type') == 'factor':
-            levels = [str(v) for v in t.get('levels') or []]
-            meta[col] = pd.Categorical(meta[col].astype('string').astype(object).where(meta[col].notna(), None), categories=levels)
-        elif t.get('type') in ('logical', 'character'):
-            meta[col] = meta[col].astype(object).where(meta[col].notna(), None)
+    meta = read_rds_meta(d / 'meta.csv', info.get('meta') or {})
     meta = meta.reindex(cells)
     adata = ad.AnnData(X=X, obs=meta, var=pd.DataFrame(index=pd.Index(genes)))
     adata.obs_names = cells

@@ -153,7 +153,7 @@ def main():
     labels = {**AUTHOR_LABELS, **dict(spec.split('=', 1) for spec in a.label)}
     cols = Columns(n)
     cols.raw(pos)
-    cols.add('total_counts', total, 'Total counts', hidden=True)
+    cols.add('total_counts', total, 'Total counts', hidden=True, number=True)
     obs = adata.obs
     order = [c for c in CXG_LABELS if c in obs] + [c for c in obs.columns if c not in CXG_LABELS]
     for col in order:

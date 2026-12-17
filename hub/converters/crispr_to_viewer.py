@@ -67,7 +67,24 @@ def bh(p):
 
 def write_json(path: Path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, separators=(',', ':'), ensure_ascii=False, default=lambda o: o.item() if hasattr(o, 'item') else str(o)))
+    # allow_nan=False: NaN / Infinity are not JSON and the browser could not open the screen; fails the conversion instead
+    path.write_text(json.dumps(obj, separators=(',', ':'), ensure_ascii=False, allow_nan=False,
+                               default=lambda o: o.item() if hasattr(o, 'item') else str(o)))
+
+
+def finite_lfc(lfc):
+    """log2 fold changes with ±Inf (a gene with no expression left in one group of cells) replaced by the largest
+    finite change in the table, with its sign (10 when there is none): JSON has no Infinity, and the viewer lists and
+    plots numbers. Such a test still shows as the strongest change in its direction."""
+    v = lfc.to_numpy(dtype=np.float64)
+    inf = np.isinf(v)
+    if not inf.any():
+        return lfc
+    finite = np.abs(v[np.isfinite(v)])
+    cap = float(finite.max()) if finite.size else 10.0
+    print(f'  {int(inf.sum()):,} log2 fold changes are infinite (no expression left in one group): written as ±{cap:.4g}, '
+          'the largest finite change in the table', flush=True)
+    return pd.Series(np.where(inf, np.sign(v) * cap, v), index=lfc.index)
 
 
 def read_table(path: Path):
@@ -133,7 +150,7 @@ def convert_file(src: Path, out: Path, a, progress, source_label=None):
         padj = padj.loc[df.index]
     if p is None:
         p = padj
-    lfc = pd.to_numeric(df[cols['log2fc']], errors='coerce').fillna(0) if cols['log2fc'] else pd.Series(0.0, index=df.index)
+    lfc = finite_lfc(pd.to_numeric(df[cols['log2fc']], errors='coerce').fillna(0)) if cols['log2fc'] else pd.Series(0.0, index=df.index)
     gene = df[cols['gene']]
     if 'gene_id' in df.columns and cols['gene'] != 'gene_id':  # a few readouts have no symbol: use the id
         gene = gene.where(gene.notna(), df['gene_id'])

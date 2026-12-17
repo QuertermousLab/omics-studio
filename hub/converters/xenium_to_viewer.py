@@ -136,14 +136,16 @@ class Columns:
     def raw(self, arr):
         return self._add(arr)
 
-    def add(self, key, values, label=None, group=None, hidden=False):
+    def add(self, key, values, label=None, group=None, hidden=False, number=False):
+        """number=True: always a number column, even with few distinct whole values or one value in every cell (per-cell
+        totals, which log-normalization reads as numbers)."""
         s = pd.Series(np.asarray(values) if not isinstance(values, pd.Series) else values.reset_index(drop=True))
         label = label or key
         numeric = pd.api.types.is_numeric_dtype(s) and not isinstance(s.dtype, pd.CategoricalDtype)
         if numeric and not pd.api.types.is_bool_dtype(s):
             uniq = pd.unique(s.dropna())
             integer_like = len(uniq) <= 50 and np.all(np.mod(uniq, 1) == 0)
-            if not integer_like:
+            if number or not integer_like:
                 v = s.to_numpy(dtype=np.float32)
                 finite = v[np.isfinite(v)]
                 spec = dict(key=key, label=label, type='number', dtype='float32', offset=self._add(v),
@@ -341,7 +343,7 @@ def main():
     labels = dict(spec.split('=', 1) for spec in a.label)
     cols = Columns(n)
     cols.raw(pos)
-    cols.add('total_counts', total, 'Total counts (genes)', group='Xenium', hidden=True)
+    cols.add('total_counts', total, 'Total counts (genes)', group='Xenium', hidden=True, number=True)
     graph = b / 'analysis/clustering/gene_expression_graphclust/clusters.csv'
     for i, (meta, _) in enumerate(obs_tables):
         meta = meta.reindex(ids)

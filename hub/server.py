@@ -24,10 +24,12 @@ import urllib.request
 import uuid
 from collections import deque
 from pathlib import Path
+from stat import S_ISREG
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 HERE = Path(__file__).resolve().parent
 VIZHUB = HERE.parent
@@ -143,6 +145,19 @@ def checked_path(path: str):
     return Path(p)
 
 
+def file_state(p):
+    """'file', 'missing' (no such file, or not a regular file) or 'unknown' (it cannot be told now). On Python 3.12
+    Path.is_file() raises instead of answering when a folder cannot be read (EACCES after a chmod, ESTALE or EIO on
+    NFS): such a folder is "not available right now", never "gone"."""
+    try:
+        st = os.stat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return 'missing'
+    except OSError:
+        return 'unknown'
+    return 'file' if S_ISREG(st.st_mode) else 'missing'
+
+
 def slugify(text):
     s = re.sub(r'[^a-z0-9]+', '-', str(text).lower().replace('µ', 'u')).strip('-')[:60]
     return s or 'dataset'
@@ -182,7 +197,9 @@ def folder_facts(root: Path, info):
     try:
         if info['type'] == 'viewer-slide':
             m = json.loads((root / 'slide.json').read_text())
-            facts = dict(nCells=m.get('nCells'), nGenes=len(m.get('genes') or []), technology=m.get('technology'), species=m.get('species'))
+            # more than 60,000 features (e.g. peaks): the names are in features.json and slide.json's list is empty
+            n_genes = len(m.get('genes') or []) or ((m.get('assays') or [{}])[0].get('nFeatures') or 0)
+            facts = dict(nCells=m.get('nCells'), nGenes=n_genes, technology=m.get('technology'), species=m.get('species'))
         elif info['type'] == 'viewer-project':
             pj = json.loads((root / 'project.json').read_text()) if (root / 'project.json').exists() else {}
             facts = dict(nCells=sum(s.get('nCells') or 0 for s in info['details']['slides']), technology=pj.get('technology'),
@@ -218,6 +235,12 @@ def register_folder(root: Path, owner, *, title=None, source=None, job=None, id_
     if info['type'] == 'viewer-collection' or not info.get('ready'):
         raise HTTPException(400, f'{root} is not a viewer dataset ({info["type"]})')
     info['kind'] = viewer_kind(info, kind)
+    if info['type'] == 'viewer-slide':
+        layout, slides = 'slide', [dict(id=info['details'].get('id') or 'main', title=info['title'], dir='')]
+    elif info['type'] == 'viewer-project':
+        layout, slides = 'project', [dict(id=s['id'], title=s['title'], dir=s['id']) for s in info['details']['slides']]
+    else:
+        layout, slides = 'screen', []
     with lock:
         existing = next((d for d in registry['datasets'] if d['root'] == str(root) and d.get('owner') == owner['id']
                          and d['kind'] == info['kind']), None)
@@ -227,6 +250,8 @@ def register_folder(root: Path, owner, *, title=None, source=None, job=None, id_
                 facts.pop('description', None)
             if existing.get('edited'):  # its samples were edited here: keep their totals
                 facts.pop('nCells', None)
+            else:  # the folder's samples as they are now (e.g. a sample added to the project); edited ones are kept
+                existing.update(layout=layout, slides=slides)
             existing.update(facts, updated=int(time.time()))
             if title:
                 existing['title'] = title
@@ -235,12 +260,6 @@ def register_folder(root: Path, owner, *, title=None, source=None, job=None, id_
             save_registry()
             record_library(existing)
             return existing
-        if info['type'] == 'viewer-slide':
-            layout, slides = 'slide', [dict(id=info['details'].get('id') or 'main', title=info['title'], dir='')]
-        elif info['type'] == 'viewer-project':
-            layout, slides = 'project', [dict(id=s['id'], title=s['title'], dir=s['id']) for s in info['details']['slides']]
-        else:
-            layout, slides = 'screen', []
         name = title or info.get('title') or root.name
         generated = root.name.endswith(detect.OUTPUT_SUFFIX) or STATE in root.parents
         d = dict(id=id_ or (unique_id(name, f'{name}-{KIND_PATH[info["kind"]]}') if generated else unique_id(root.name, name, f'{root.name}-{KIND_PATH[info["kind"]]}')), kind=info['kind'], title=name, root=str(root), layout=layout, slides=slides,
@@ -347,7 +366,8 @@ def _sync_entry(e, reg, busy, now):
         author = next((d for d in reg if d['id'] == e.get('datasetId') and d.get('owner') == e.get('owner')), None)
         snap = library_snapshot(author) if author else {'slides': e['slides']}
         marker = sample_marker(e['kind'])
-        slides = [s for s in snap['slides'] if s.get('root') and (Path(s['root']) / marker).is_file()]
+        # a sample whose folder cannot be read right now is kept; only one whose files are gone is left out
+        slides = [s for s in snap['slides'] if s.get('root') and file_state(Path(s['root']) / marker) != 'missing']
         if not slides:
             return False
         if len(slides) != len(snap['slides']):  # samples whose files are gone
@@ -360,8 +380,11 @@ def _sync_entry(e, reg, busy, now):
         e['updating'] = True
         return True
     e.pop('updating', None)
-    if not (root / ('slide.json' if e['layout'] == 'slide' else 'project.json')).is_file():
+    state = file_state(root / ('slide.json' if e['layout'] == 'slide' else 'project.json'))
+    if state == 'missing':
         return False
+    if state == 'unknown':  # cannot be read right now (permissions, NFS): kept as it is until it can
+        return True
     stamp = folder_stamp(root, e['layout'])
     if stamp != e.get('stamp'):
         info = detect.inspect_folder(root)
@@ -396,6 +419,15 @@ def _sync_entry(e, reg, busy, now):
     return True
 
 
+def _sync_or_keep(e, reg, busy, now):
+    """_sync_entry, keeping the entry as it is when checking it fails (one entry never breaks the library)."""
+    try:
+        return _sync_entry(e, reg, busy, now)
+    except Exception as exc:
+        print(f'library sync: {e.get("key")}: {type(exc).__name__}: {exc}', file=sys.stderr)
+        return True
+
+
 def library_sync(force=False):
     if not force and time.time() - _library_checked['at'] < LIBRARY_TTL:
         return
@@ -404,7 +436,7 @@ def library_sync(force=False):
         now = int(time.time())
         busy = {j['out'] for j in jobs.values() if j['status'] in ('queued', 'running')}
         before = json.dumps(library, sort_keys=True)
-        kept = [e for e in library['entries'] if _sync_entry(e, registry['datasets'], busy, now)]
+        kept = [e for e in library['entries'] if _sync_or_keep(e, registry['datasets'], busy, now)]
         # a source converted again into another folder (state/converted/ when its folder is read-only): the newest
         newest = {}
         for e in kept:
@@ -422,17 +454,20 @@ def library_seed():
     """Datasets and finished conversions from before the library existed (or missed): add them."""
     keys = {e['key'] for e in library['entries']}
     for d in sorted(registry['datasets'], key=lambda d: d.get('added', 0)):
-        if d.get('fromLibrary') or library_key(d) not in keys:
-            record_library(d, now=d.get('added'))
-            keys.add(library_key(d))
-        else:  # its entry exists: only make sure this workspace is among its users
-            e = next(x for x in library['entries'] if x['key'] == library_key(d))
-            if d.get('ownerName') and d['ownerName'] not in e.setdefault('users', []):
-                e['users'].append(d['ownerName'])
-                save_library()
+        try:  # one dataset (a folder gone or unreadable) never stops the hub from starting
+            if d.get('fromLibrary') or library_key(d) not in keys:
+                record_library(d, now=d.get('added'))
+                keys.add(library_key(d))
+            else:  # its entry exists: only make sure this workspace is among its users
+                e = next(x for x in library['entries'] if x['key'] == library_key(d))
+                if d.get('ownerName') and d['ownerName'] not in e.setdefault('users', []):
+                    e['users'].append(d['ownerName'])
+                    save_library()
+        except Exception as exc:
+            print(f'library seed: {d.get("id")}: {type(exc).__name__}: {exc}', file=sys.stderr)
     for j in sorted(jobs.values(), key=lambda j: j['created']):
         out = Path(j.get('out') or '')
-        if j['status'] != 'done' or str(out) in keys or not (out / 'vizhub.json').is_file():
+        if j['status'] != 'done' or str(out) in keys or file_state(out / 'vizhub.json') != 'file':
             continue
         info = detect.inspect_folder(out)
         if not info.get('ready') or info['type'] == 'viewer-collection':
@@ -506,6 +541,33 @@ def job_public(j, log_lines=0):
     return out
 
 
+# A converter stopped by one of these was stopped from outside (systemd, a reboot, an administrator) and resumes; any
+# other signal (SIGKILL from the out-of-memory killer, SIGSEGV …) is the converter dying: CRASH_RETRIES more tries.
+STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT}
+CRASH_RETRIES = 2
+
+
+def signal_name(num):
+    try:
+        return signal.Signals(num).name
+    except ValueError:
+        return f'signal {num}'
+
+
+def drop_fresh(j):
+    """Take "Convert again" / "Start over" (--fresh, which start_job puts right after --fragment-workers N) out of a
+    started job's command: once it has cleared the earlier attempt's checkpoints, a resumed job continues from its own.
+    True when the command changed."""
+    cmd = j.get('cmd') or []
+    if '--fragment-workers' not in cmd:
+        return False
+    i = len(cmd) - cmd[::-1].index('--fragment-workers') + 1  # two after its last occurrence (a title could be the same)
+    if i < len(cmd) and cmd[i] == '--fresh':
+        j['cmd'] = cmd[:i] + cmd[i + 1:]
+        return True
+    return False
+
+
 def run_job(jid):
     j = jobs[jid]
     try:
@@ -530,6 +592,8 @@ def run_job(jid):
         for line in proc.stdout:
             logf.write(line)
             line = line.rstrip('\n')
+            if line.startswith('@@progress ') and drop_fresh(j):  # past its start: --fresh has cleared the old checkpoints
+                save_jobs()
             if line.startswith('@@notice '):
                 note = line[len('@@notice '):].strip()
                 j['notices'] = [x for x in j.get('notices', []) if x != note][-2:] + [note]
@@ -553,14 +617,31 @@ def run_job(jid):
         if j['status'] == 'cancelled':
             save_jobs()
             return
-        if code < 0:
-            # stopped by a signal (systemd stopping or restarting the hub, a reboot): not a failure. The job waits
+        if code < 0 and -code in STOP_SIGNALS:
+            # stopped from outside (systemd stopping or restarting the hub, a reboot): not a failure. The job waits
             # in the queue and continues from its checkpoints when the hub starts again (or in a minute if the
             # hub keeps running, e.g. the converter alone was stopped).
             j.update(status='queued', resumes=j.get('resumes', 0) + 1,
                      message='Interrupted: continues from its last finished step when the hub runs again')
             save_jobs()
             threading.Timer(60, lambda: enqueue(jid) if jobs.get(jid, {}).get('status') == 'queued' else None).start()
+            return
+        if code < 0:
+            # the converter died on its own: killed by the kernel's out-of-memory killer (SIGKILL) or crashed
+            # (SIGSEGV, SIGBUS, SIGABRT …). Tried again from its checkpoints a few times, then failed (no endless loop).
+            name = signal_name(-code)
+            j['crashes'] = j.get('crashes', 0) + 1
+            why = 'often: out of memory' if -code == signal.SIGKILL else 'the converter crashed'
+            if j['crashes'] <= CRASH_RETRIES:
+                j.update(status='queued', resumes=j.get('resumes', 0) + 1,
+                         message=f'Interrupted: the converter was killed by {name} ({why}); trying again from its last '
+                                 f'finished step in a minute (attempt {j["crashes"] + 1} of {CRASH_RETRIES + 1})')
+                save_jobs()
+                threading.Timer(60, lambda: enqueue(jid) if jobs.get(jid, {}).get('status') == 'queued' else None).start()
+                return
+            j.update(status='failed', finished=int(time.time()),
+                     message=f'The converter was killed by {name} {j["crashes"]} times ({why}); last output: {last_line[:300] or "none"}')
+            save_jobs()
             return
         if code != 0:
             m = detect.read_manifest(Path(j['out'])) or {}
@@ -876,6 +957,11 @@ def summary(request: Request):
 async def add_dataset(request: Request):
     ws = workspace_of(request)
     body = await request.json()
+    # inspecting a file (an h5ad's annotations, an rds) can take seconds on NFS: off the event loop
+    return await run_in_threadpool(_add_dataset, ws, body)
+
+
+def _add_dataset(ws, body):
     src = checked_path(body.get('path', ''))
     info = detect.inspect(src)
     title = (body.get('title') or '').strip() or None
@@ -892,12 +978,13 @@ async def add_dataset(request: Request):
         m = out.get('manifest') or {}
         d = register_folder(Path(out['path']), ws, title=title or m.get('title'), source=str(src), id_=None, kind=body.get('kind'))
         return {'datasets': [public(d)], 'reused': True}
-    running = next((j for j in jobs.values() if j['source'] == str(src) and j['status'] in ('queued', 'running')), None)
-    if running:
-        if running.get('owner') == ws['id']:
-            return {'job': job_public(running)}
-        raise HTTPException(409, f'{running.get("ownerName")} is converting this file right now; add it again when that finishes')
-    return {'job': job_public(start_job(src, info, body, ws))}
+    with lock:  # the check and the new job at once: two requests (now in threads) never start two conversions of a file
+        running = next((j for j in jobs.values() if j['source'] == str(src) and j['status'] in ('queued', 'running')), None)
+        if running:
+            if running.get('owner') == ws['id']:
+                return {'job': job_public(running)}
+            raise HTTPException(409, f'{running.get("ownerName")} is converting this file right now; add it again when that finishes')
+        return {'job': job_public(start_job(src, info, body, ws))}
 
 
 # ---------- combined datasets: several samples (slides of the workspace's datasets) shown as one project
@@ -912,29 +999,41 @@ def slide_dir(d, s):
     return Path(s['root']) if s.get('root') else Path(d['root']) / s['dir']
 
 
-def combined_slides(items, ws, kind):
+def combined_slides(items, ws, kind, current=None):
     """[{dataset, slide, title, id?}] (the caller's datasets of this viewer) -> slides of a combined dataset, or the
     edited samples of a project (its own samples are {dataset: itself, slide}; `folderSlides` keeps the folder's).
-    `id` keeps an existing sample's id (its ?s= link) through renames."""
+    `id` keeps an existing sample's id (its ?s= link) through renames. `current` is the dataset being edited: a sample
+    it already has (with its own folder) is kept from its own record when the dataset it came from can no longer give
+    it (removed from the workspace: its files stay for this dataset)."""
     if not isinstance(items, list) or len(items) < 1:
         raise HTTPException(400, 'Pick at least one sample')
     out, taken = [], set()
     for it in items[:200]:
-        src = dataset(str(it.get('dataset', '')))
-        require_owner(src, ws)
-        if src['kind'] != kind:
-            raise HTTPException(400, f'“{src["title"]}” is not a {KIND_PATH[kind]} dataset')
-        pool = samples_of(src) + [x for x in src.get('folderSlides') or [] if x['id'] not in {y['id'] for y in src['slides']}]
-        s = next((x for x in pool if x['id'] == it.get('slide')), None) or (pool[0] if len(pool) == 1 and not it.get('slide') else None)
-        if not s:
-            raise HTTPException(400, f'“{src["title"]}” has no sample {it.get("slide")!r}')
-        if s.get('fromDataset') and s.get('fromDataset') != src['id']:  # a sample of a combined / edited dataset: its origin
-            src = registry_get(s['fromDataset']) or src
+        did = str(it.get('dataset', ''))
+        kept = next((x for x in (current or {}).get('slides') or [] if x.get('root') and x.get('fromDataset') == did
+                     and (x.get('fromSlide') or x['id']) == it.get('slide')), None)
+        try:
+            src = dataset(did)
+            require_owner(src, ws)
+            if src['kind'] != kind:
+                raise HTTPException(400, f'“{src["title"]}” is not a {KIND_PATH[kind]} dataset')
+            pool = samples_of(src) + [x for x in src.get('folderSlides') or [] if x['id'] not in {y['id'] for y in src['slides']}]
+            s = next((x for x in pool if x['id'] == it.get('slide')), None) or (pool[0] if len(pool) == 1 and not it.get('slide') else None)
+            if not s:
+                raise HTTPException(400, f'“{src["title"]}” has no sample {it.get("slide")!r}')
+        except HTTPException:
+            if not kept:
+                raise
+            s = kept
+            src = {'id': did, 'title': kept.get('fromTitle') or kept['title'], 'slides': []}
+        else:
+            if s.get('fromDataset') and s.get('fromDataset') != src['id']:  # a sample of a combined / edited dataset: its origin
+                src = registry_get(s['fromDataset']) or src
         folder = slide_dir(src, s) if not s.get('root') else Path(s['root'])
         marker = 'project.json' if kind == 'crispr' else 'slide.json'
-        if not (folder / marker).is_file():
-            raise HTTPException(400, f'{folder} has no {marker}')
-        title = (str(it.get('title') or '').strip() or (s['title'] if len(samples_of(src)) > 1 else src['title']))[:120]
+        if file_state(folder / marker) != 'file':
+            raise HTTPException(400, f'{folder} has no {marker} (or it cannot be read now)')
+        title = (str(it.get('title') or '').strip() or (s['title'] if s is kept or len(samples_of(src)) > 1 else src['title']))[:120]
         want = slugify(it.get('id') or title)
         sid, k = want, 2
         while sid in taken:
@@ -953,6 +1052,21 @@ def combined_slides(items, ws, kind):
 
 def registry_get(id_):
     return next((d for d in registry['datasets'] if d['id'] == id_), None)
+
+
+def sample_source(sl):
+    """The source file of a CRISPR screen that is a sample of a combined dataset (its PerturbNMF reports are found next to
+    it): its dataset's (`fromDataset`), else, when that dataset was removed or the combined dataset is a copy from the
+    shared library (which keeps no fromDataset), that of a dataset or shared entry of the same screen folder."""
+    src = registry_get(sl.get('fromDataset'))
+    if src:
+        return src.get('source')
+    root = os.path.normpath(sl.get('root') or '/')  # registered roots may end with a slash, a sample's never does
+    d = next((x for x in registry['datasets'] if not x.get('combined') and os.path.normpath(x['root']) == root), None)
+    if d:
+        return d.get('source')
+    e = next((x for x in library['entries'] if not x.get('combined') and os.path.normpath(x.get('root') or '/') == root), None)
+    return (e or {}).get('source')
 
 
 def combined_facts(slides):
@@ -993,7 +1107,7 @@ async def edit_dataset(id_: str, request: Request):
     editable = d.get('combined') or d['layout'] == 'project'
     if 'slides' in body and not editable:
         raise HTTPException(400, 'Only datasets with several samples can be edited this way; use Combine datasets')
-    slides = combined_slides(body['slides'], workspace_of(request), d['kind']) if 'slides' in body else None
+    slides = combined_slides(body['slides'], workspace_of(request), d['kind'], current=d) if 'slides' in body else None
     old_title = d['title']
     with lock:
         for k, n in (('title', 300), ('description', 2000)):
@@ -1176,7 +1290,8 @@ async def add_from_library(request: Request):
         if mine:
             return {'dataset': public(mine), 'existing': True}
         marker = sample_marker(e['kind'])
-        slides = [{**s, 'fromTitle': s.get('fromTitle') or s['title']} for s in e['slides'] if (Path(s['root']) / marker).is_file()]
+        slides = [{**s, 'fromTitle': s.get('fromTitle') or s['title']} for s in e['slides']
+                  if file_state(Path(s['root']) / marker) != 'missing']
         if not slides:
             raise HTTPException(404, 'The samples of this combined dataset were removed')
         with lock:
@@ -1188,10 +1303,13 @@ async def add_from_library(request: Request):
             save_registry()
             record_library(d)
         return {'dataset': public(d)}
-    mine = next((d for d in reg if own(d, ws) and d['root'] == e['root'] and not d.get('combined')), None)
+    # the viewer page it is added from (spatial, singlecell, crispr): a slide with tissue coordinates and an embedding
+    # opens in either viewer (register_folder: viewer_kind); without it, in the one the folder suggests
+    kind = body.get('kind') if isinstance(body.get('kind'), str) and body.get('kind') in KIND_PATH else None
+    mine = next((d for d in reg if own(d, ws) and d['root'] == e['root'] and not d.get('combined') and (not kind or d['kind'] == kind)), None)
     if mine:
         return {'dataset': public(mine), 'existing': True}
-    return {'dataset': public(register_folder(Path(e['root']), ws, title=title, source=e.get('source')))}
+    return {'dataset': public(register_folder(Path(e['root']), ws, title=title, source=e.get('source'), kind=kind))}
 
 
 @app.post('/hub/api/library/hide')
@@ -1283,14 +1401,15 @@ def projects(kind: str, request: Request, include: str = ''):
                 except Exception:
                     continue
                 src = registry_get(sl.get('fromDataset')) or {}
+                source = sample_source(sl)
                 out.append({**pj, 'id': d['id'], 'sample': sl['id'], 'group': d['title'], 'groupDescription': d.get('description') or '',
                             'title': sl['title'], 'url': f'{view_url(d)}?s={sl["id"]}', 'base': f'{base}/{sl["id"]}',
                             'arcs': f'/hub/api/arcs/{d["id"]}/{sl["id"]}', 'mine': own(d, ws), 'ownerName': d.get('ownerName'),
-                            'reports': report_links(sl['root'], src.get('source')),
+                            'reports': report_links(sl['root'], source),
                             # reports belong to the screen the sample comes from; its owner manages them
                             'reportsOf': src.get('id') if src.get('layout') == 'screen' else None,
                             'reportsEditable': bool(src) and own(src, ws) and src.get('layout') == 'screen',
-                            **screen_extras(d['id'], sl['id'], sl['root'], src.get('source')),
+                            **screen_extras(d['id'], sl['id'], sl['root'], source),
                             'slides': [], 'downloads': []})
             continue
         if d['layout'] == 'screen':
@@ -1400,7 +1519,7 @@ def report_file(rid: str, rest: str, request: Request):
         for d in registry['datasets']:
             if d['kind'] == 'crispr':
                 for sl in (d['slides'] or [dict(root=d['root'])]):
-                    report_links(sl.get('root') or d['root'], (registry_get(sl.get('fromDataset')) or d).get('source'))
+                    report_links(sl.get('root') or d['root'], sample_source(sl) if sl.get('root') else d.get('source'))
         path = _report_paths.get(rid)
     if not path:
         raise HTTPException(404, 'no such report')
@@ -1409,7 +1528,7 @@ def report_file(rid: str, rest: str, request: Request):
     if rel.startswith(('..', '/')):
         raise HTTPException(400, 'bad path')
     target = folder / rel
-    if not target.is_file():
+    if file_state(target) != 'file':
         raise HTTPException(404, f'{rel} not found')
     return FileResponse(target, headers={'cache-control': 'private, max-age=300'})
 
@@ -1539,7 +1658,7 @@ def slide_folder(base: str):
     folder = Path(sl['root']) / rest if sl else Path(d['root']) / ('' if rel == '.' else rel)
     if d.get('combined') and not sl:
         raise HTTPException(404, f'no sample {sid}')
-    if not (folder / 'slide.json').is_file():
+    if file_state(folder / 'slide.json') != 'file':
         raise HTTPException(404, 'No slide there')
     return d, folder
 
@@ -1555,7 +1674,7 @@ def module_matrix(folder, assay):
 
 def module_genes(matrix, body):
     wanted = body.get('genes')
-    wanted = module_score.parse_genes(' '.join(map(str, wanted)) if isinstance(wanted, list) else wanted)
+    wanted = module_score.parse_genes('\n'.join(map(str, wanted)) if isinstance(wanted, list) else wanted, matrix.names)
     if not wanted:
         raise HTTPException(400, 'Give some genes: separated by spaces, commas or new lines')
     idx, used, converted, missing = module_score.resolve(matrix.names, wanted[:2000])
@@ -1576,19 +1695,45 @@ async def compute_module_score(request: Request):
     """A gene list's score in every cell (float32, application/octet-stream; what was used in x-module). 202 with the
     progress while the slide's rank cache is built (once per slide and assay)."""
     body = await request.json()
+    # reading the matrix and scoring take seconds on large datasets: off the event loop, so other requests go on
+    return await run_in_threadpool(_compute_module_score, body)
+
+
+def rank_cache_failed(folder, matrix):
+    """A failed rank cache build: its error once (a 500 the page shows), so that the next request builds it again."""
+    error = MODULES.take_error(folder, matrix)
+    if error:
+        raise HTTPException(500, f'Could not rank the genes: {error}')
+
+
+HEADER_BUDGET = 16_000  # bytes of the x-module header (the gateway refuses header lines over 64 KiB)
+
+
+def module_header(info):
+    """x-module: what was used, with the lists cut to a bounded sample (their full lengths in nUsed, nMissing,
+    nConverted)."""
+    head = {**info, 'nUsed': len(info['used']), 'nMissing': len(info['missing']), 'nConverted': len(info['converted'])}
+    n_used, n_missing, n_converted = 500, 200, 200
+    while True:
+        out = json.dumps({**head, 'used': info['used'][:n_used], 'missing': info['missing'][:n_missing],
+                          'converted': dict(list(info['converted'].items())[:n_converted])})
+        if len(out) <= HEADER_BUDGET or not (n_used or n_missing or n_converted):
+            return out
+        n_used, n_missing, n_converted = n_used // 2, n_missing // 2, n_converted // 2
+
+
+def _compute_module_score(body):
     _, folder = slide_folder(body.get('base'))
     matrix = module_matrix(folder, body.get('assay'))
     idx, info = module_genes(matrix, body)
     ranks = MODULES.ranks(folder, matrix)
     if ranks is None:
+        rank_cache_failed(folder, matrix)
         st = MODULES.status(folder, matrix)
-        if st.get('error'):
-            raise HTTPException(500, f'Could not rank the genes: {st["error"]}')
         return JSONResponse({'building': True, 'progress': st.get('progress', 0), **info}, status_code=202)
     values, how = module_values(matrix, ranks, idx, str(body.get('method') or 'auc'))
     info.update(how)
-    head = json.dumps({**info, 'missing': info['missing'][:200], 'used': info['used'][:500]})
-    return Response(values.tobytes(), media_type='application/octet-stream', headers={'x-module': head})
+    return Response(values.tobytes(), media_type='application/octet-stream', headers={'x-module': module_header(info)})
 
 
 @app.get('/hub/api/module-scores')
@@ -1602,6 +1747,10 @@ async def save_module_score(request: Request):
     """Save a score under a label: computed again here, kept as a float32 file beside the others of the slide."""
     ws = workspace_of(request)
     body = await request.json()
+    return await run_in_threadpool(_save_module_score, ws, body)
+
+
+def _save_module_score(ws, body):
     _, folder = slide_folder(body.get('base'))
     name = ' '.join(str(body.get('name') or '').split())[:80]
     if not name:
@@ -1610,6 +1759,7 @@ async def save_module_score(request: Request):
     idx, info = module_genes(matrix, body)
     ranks = MODULES.ranks(folder, matrix)
     if ranks is None:
+        rank_cache_failed(folder, matrix)
         raise HTTPException(409, 'The genes are still being ranked: try again in a moment')
     values, how = module_values(matrix, ranks, idx, str(body.get('method') or 'auc'))
     entry = {'name': name, 'assay': matrix.key, **how, 'genes': info['used'], 'missing': info['missing'],
@@ -1673,7 +1823,7 @@ def expression_sample(id_, sample):
         raise HTTPException(400, f'Pick a sample (sample=…): {", ".join(x["id"] for x in slides)}' if not sample
                             else f'No sample {sample!r}; there are: {", ".join(x["id"] for x in slides)}')
     folder = slide_dir(d, s)
-    if not (folder / 'slide.json').is_file():
+    if file_state(folder / 'slide.json') != 'file':
         raise HTTPException(404, f'Sample {s["id"]} has no viewer data')
     return d, s, folder
 
@@ -1777,6 +1927,11 @@ async def expression_distribution(id_: str, request: Request):
     category annotation): densities, quartiles and sampled points for violin and ridge plots. 202 while a module
     score's rank cache is built."""
     p = await expression_params(request)
+    # reading the matrix (and a module score's ranks) takes seconds on large datasets: off the event loop
+    return await run_in_threadpool(_expression_distribution, id_, p)
+
+
+def _expression_distribution(id_, p):
     d, s, folder = expression_sample(id_, p.get('sample'))
     cells = expression.Cells(folder)
     value = str(p.get('value') or 'normalized').lower()
@@ -1804,9 +1959,8 @@ async def expression_distribution(id_: str, request: Request):
             idx, ginfo = module_genes(matrix, {'genes': p['moduleGenes']})
             ranks = MODULES.ranks(folder, matrix)
             if ranks is None:
+                rank_cache_failed(folder, matrix)
                 st = MODULES.status(folder, matrix)
-                if st.get('error'):
-                    raise HTTPException(500, f'Could not rank the genes: {st["error"]}')
                 return JSONResponse({'building': True, 'progress': st.get('progress', 0)}, status_code=202)
             values, how = module_values(matrix, ranks, idx, str(p.get('method') or 'auc'))
             vals = values.astype(np.float64)
@@ -1834,7 +1988,10 @@ async def expression_distribution(id_: str, request: Request):
         else:
             codes, labels = None, ['All cells']
             info['group'] = None
-        points = max(0, min(2000, int(p.get('points') or 300)))
+        try:
+            points = max(0, min(2000, int(p['points']) if p.get('points') not in (None, '') else 300))
+        except (TypeError, ValueError):
+            raise expression.Problem('points is a number of cells (0 to 2000)')
         nonzero = str(p.get('nonzero') or '').lower() in ('1', 'true', 'yes')
         out = expression.distribution(vals, rows, codes, labels, nonzero=nonzero, points=points)
     except expression.Problem as exc:
@@ -1947,7 +2104,7 @@ def screen_link_file(id_: str, sample: str, rest: str, request: Request):
         sl = next((x for x in d['slides'] if x.get('root') and x['id'] == sample), None)
         if not sl:
             raise HTTPException(404, f'no sample {sample}')
-        root, source = sl['root'], (registry_get(sl.get('fromDataset')) or {}).get('source')
+        root, source = sl['root'], sample_source(sl)
     if rest == 'programs.json':
         data = screen_programs(root, source)
         if not data:
@@ -1960,7 +2117,7 @@ def screen_link_file(id_: str, sample: str, rest: str, request: Request):
     if not a or rel.startswith(('..', '/')) or '/' in rel:
         raise HTTPException(404, 'no such file')
     p = Path(a['root']) / rel
-    if not p.is_file():
+    if file_state(p) != 'file':
         raise HTTPException(404, f'{rel} not found')
     return serve_range(p, request)
 
@@ -1980,7 +2137,10 @@ def data(id_: str, rest: str, request: Request):
         raise HTTPException(404, f'no sample {sid}')
     else:
         p = Path(d['root']) / rel
-    if not p.is_file():
+    state = file_state(p)
+    if state == 'unknown':
+        raise HTTPException(503, f'{rel} cannot be read right now (no permission, or its volume is not available)')
+    if state != 'file':
         raise HTTPException(404, f'{rel} not found')
     return serve_range(p, request)
 
