@@ -1,7 +1,7 @@
 // "Export & plots" in the spatial and single-cell viewers: the expression of chosen genes in chosen cells as a file
 // (hub: /hub/api/datasets/<id>/matrix, expression.py), and one gene's or module score's distribution per group as a
 // violin or ridge plot (/hub/api/datasets/<id>/distribution: densities computed on the server, drawn here as SVG).
-import { esc, figureBlob, toast } from './common';
+import { copyText, esc, figureBlob, toast } from './common';
 import type { Viewer } from './spatial/viewer';
 
 export interface ExpressionContext {
@@ -59,7 +59,7 @@ export function plotSvg(d: Distribution, type: 'violin' | 'ridge', colors: strin
     d.droppedGroups ? `${d.droppedGroups} smaller groups left out` : ''].filter(Boolean).join(' · ');
   const subtitle = `<text x="16" y="40" font-size="11.5" fill="${ink}" fill-opacity=".65">${esc(sub)}</text>`;
   const font = `font-family="Arial, Helvetica, sans-serif"`;  // exported figures are set in Arial
-  const color = (g: Group) => colors[g.code] ?? '#8fbcbb';
+  const color = (g: Group) => esc(colors[g.code] ?? '#8fbcbb');  // the dataset's colors: text from the file
   const tip = (g: Group) => `<title>${esc(`${g.name} · ${g.cells.toLocaleString()} cells · ${g.cells ? Math.round((100 * g.expressing) / g.cells) : 0}% above 0 · median ${num(g.median ?? 0)} · mean ${num(g.mean ?? 0)}`)}</title>`;
   const jitter = rng(7);
   if (type === 'violin') {
@@ -136,7 +136,7 @@ export function mountExpression(ctx: ExpressionContext) {
     if (!spec) { $('cats').innerHTML = ''; return; }
     const n = counts(key), colors = v().catColors.get(key) ?? [];
     $('cats').innerHTML = spec.categories!.map((c, i) => n[i] ? `<li><label class="check"><input type="checkbox" value="${esc(c)}" data-i="${i}">
-      <span class="sw" style="background:${colors[i] ?? '#ccc'}"></span><span class="nm">${esc(c)}</span><span class="n">${n[i].toLocaleString()}</span></label></li>` : '').join('');
+      <span class="sw" style="background:${esc(colors[i] ?? '#ccc')}"></span><span class="nm">${esc(c)}</span><span class="n">${n[i].toLocaleString()}</span></label></li>` : '').join('');
     renderCount();
   }
 
@@ -192,7 +192,7 @@ export function mountExpression(ctx: ExpressionContext) {
       const blob = await res.blob();
       ctx.save(blob, name);
       const conv = Object.entries((info.converted ?? {}) as Record<string, string>);
-      note([`<b>${name}</b> · ${info.cells.toLocaleString()} cells × ${info.genes.toLocaleString()} ${info.value === 'counts' ? 'counts' : 'normalized values'} · ${(blob.size / 1e6).toFixed(1)} MB`,
+      note([`<b>${esc(name)}</b> · ${info.cells.toLocaleString()} cells × ${info.genes.toLocaleString()} ${info.value === 'counts' ? 'counts' : 'normalized values'} · ${(blob.size / 1e6).toFixed(1)} MB`,
         conv.length ? `<span class="warn">Matched by another spelling: ${esc(conv.slice(0, 10).map(([a, b]) => `${a} → ${b}`).join(', '))}</span>` : '',
         info.missing?.length ? `<span class="warn">Not in this dataset: ${esc(info.missing.slice(0, 12).join(', '))}${info.missing.length > 12 ? ' …' : ''}</span>` : '',
         info.missingCells ? `<span class="warn">${info.missingCells} cell ids not found</span>` : ''].filter(Boolean).join('<br>'));
@@ -217,11 +217,12 @@ export function mountExpression(ctx: ExpressionContext) {
     } else {
       cmd = `curl -o '${ctx.dataset}.${body.format === 'mtx' ? 'zip' : body.format}' -H 'content-type: application/json' -d '${JSON.stringify(body).replace(/'/g, "'\\''")}' '${url}'`;
     }
-    try {
-      await navigator.clipboard.writeText(cmd);
+    if (await copyText(cmd)) {
       note(`Copied the API call (${'mask' in body ? 'POST with the cells as a bit mask' : 'GET'}) — see the tutorial for every parameter.`);
-    } catch {
-      note(`<code class="mono">${esc(cmd.length > 600 ? cmd.slice(0, 600) + '…' : cmd)}</code>`);
+    } else {
+      // the browser would not copy: the whole command, to select and copy by hand
+      note(`Copy the API call:<textarea class="input mono" style="height:auto" rows="4" readonly spellcheck="false" data-expr-cmd>${esc(cmd)}</textarea>`);
+      $<HTMLTextAreaElement>('cmd').select();
     }
   }
 

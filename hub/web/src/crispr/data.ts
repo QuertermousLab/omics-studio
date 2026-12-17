@@ -49,7 +49,10 @@ export interface Target {
 /** Rows of a Perturb-seq block: the other side's index, log2FC, -log10 p, -log10 adj p. */
 export interface Effects { index: Uint32Array; log2fc: Float32Array; nlog10p: Float32Array; nlog10padj: Float32Array }
 
-export const SIGNIFICANT = 1; // -log10(0.1): FDR (SCEPTRE adjusted P) < 0.1
+/** The screen's significance threshold: the FDR it was converted with ("Add data", project.json `fdr`), else 0.1. */
+export const screenFdr = (screen: { fdr?: number }) => (typeof screen.fdr === 'number' && screen.fdr > 0 && screen.fdr <= 1 ? screen.fdr : 0.1);
+/** The same threshold as -log10 adjusted P (results store P values as -log10): significant at or above it. */
+export const significantAt = (fdr: number) => -Math.log10(fdr);
 
 export const listScreens = (include = '') => fetchOk(`/hub/api/projects?kind=crispr&include=${encodeURIComponent(include)}`, {
   headers: workspace() ? { 'x-vizhub-workspace': workspace()!.id } : {},

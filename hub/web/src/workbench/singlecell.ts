@@ -61,7 +61,7 @@ export function singleCellPage(root: HTMLElement) {
     <section class="card wb-card" data-run></section>
     <div class="wb-actions"><button type="button" class="btn btn--light" data-check>Check paths on the server</button>
       <button type="button" class="btn btn--light" data-preview>Show script</button><span class="spacer"></span><button type="button" class="btn btn--primary" data-start>Start</button></div>`;
-  bindBrowse(root, { ref: /\.(rds|h5seurat)$/i });
+  bindBrowse(root, { ref: /\.rds$/i });  // the analysis reads the reference with readRDS
   const run = new RunPanel($('[data-run]', root), 'analysis');
   const val = (n: string) => root.querySelector<HTMLInputElement>(`[name="${n}"]`)?.value.trim() ?? '';
   const on = (n: string) => !!root.querySelector<HTMLInputElement>(`[name="${n}"]`)?.checked;

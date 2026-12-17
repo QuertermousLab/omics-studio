@@ -18,7 +18,14 @@
   const projectId = decodeURIComponent(location.pathname.split('/')[2] ?? '') || (params.get('p') ?? '');
   let slideId = params.get('s') ?? '';
   let assayKey = params.get('assay') ?? '';
-  const query = (gene?: string) => `?s=${encodeURIComponent(slideId)}${assayKey && v?.slide.assays.length > 1 ? `&assay=${encodeURIComponent(assayKey)}` : ''}${gene ? `&gene=${encodeURIComponent(gene)}` : ''}`;
+  // the address's other parameters (?f= filters, saveFilters) stay as they are
+  const query = (gene?: string) => {
+    const q = new URLSearchParams(location.search);
+    q.set('s', slideId);
+    if (assayKey && v?.slide.assays.length > 1) q.set('assay', assayKey); else q.delete('assay');
+    if (gene) q.set('gene', gene); else q.delete('gene');
+    return `?${q}`;
+  };
   initChrome(kindPath);
   const viewerName = kind === 'spatial' ? 'Spatial viewer' : 'Single-cell viewer';
   const canvas = $('canvas'), msg = $('msg');
@@ -52,7 +59,7 @@
     legend.innerHTML = order.map((i) => {
       const out = kept && !kept[i];
       return `<li class="${out ? 'filtered' : vis[i] ? '' : 'off'}" data-i="${i}">
-        <label class="swatch" style="--c:${colors[i]}" title="Change color"><input type="color" value="${colors[i]}" data-c="${i}"></label>
+        <label class="swatch" style="--c:${esc(colors[i])}" title="Change color"><input type="color" value="${esc(colors[i])}" data-c="${i}"></label>
         <button type="button" class="name" data-t="${i}" ${out ? 'disabled title="Removed by the filter on this annotation"' : 'title="Click to show/hide · Alt-click to show only this"'}>${esc(spec.categories![i])}</button>
         <span class="n">${counts[i].toLocaleString()}</span>
       </li>`;
@@ -151,8 +158,10 @@
     const on = v.colorBy.kind !== 'group';
     $('scale').hidden = !on;
     if (!on) return;
-    $('scale-name').textContent = v.colorBy.kind === 'gene' ? v.slide.label(v.colorBy.gene) : v.valueLabel();
-    $<HTMLSelectElement>('norm').parentElement!.hidden = v.colorBy.kind !== 'gene' || v.slide.floatValues;
+    // counts without a per-cell total column (an older conversion) cannot be log-normalized: shown as they are
+    const noTotals = !v.slide.floatValues && !v.slide.hasTotals;
+    $('scale-name').textContent = v.colorBy.kind === 'gene' ? `${v.slide.label(v.colorBy.gene)}${noTotals ? ' · raw counts (no per-cell totals)' : ''}` : v.valueLabel();
+    $<HTMLSelectElement>('norm').parentElement!.hidden = v.colorBy.kind !== 'gene' || v.slide.floatValues || noTotals;
     lo.value = fmt(v.range[0]); hi.value = fmt(v.range[1]);
     loS.value = toSlider(v.range[0]); hiS.value = toSlider(v.range[1]);
     $('gradient').style.background = colormapGradient(v.colormap);
@@ -231,7 +240,14 @@
 
   async function switchAssay(key: string) {
     $('status').textContent = 'Loading assay…';
-    await v.slide.setAssay(key);
+    try {
+      await v.slide.setAssay(key);
+    } catch (e) {
+      // the slide keeps the assay it had: the menu shows that one again
+      $<HTMLSelectElement>('assay').value = v.slide.assay.key;
+      $('status').textContent = `Could not load the assay: ${(e as Error).message}`;
+      return;
+    }
     assayKey = key;
     renderAssay();
     clearValue();
@@ -253,6 +269,8 @@
   // ------------------------------------------------------------- chromVAR motifs
 
   const LOGO_COLORS = ['#3c9a5f', '#3b6ea8', '#e0a526', '#cc4b3c']; // A C G T
+  /** the colormap chosen before a chromVAR motif switched to the diverging one (null: nothing to restore) */
+  let cmapBeforeChromvar: string | null = null;
   let motifShown: [number, number, number, number][] | null = null;
 
   function drawLogo() {
@@ -329,6 +347,7 @@
         const q = abs[Math.floor(abs.length * 0.99)] || 1;
         v.range = [-q, q];
         v.belowMin = 'color';
+        cmapBeforeChromvar ??= v.colormap;  // restored when the cells are colored by something else (v.onChange)
         v.colormap = 'rdbu';
         $<HTMLSelectElement>('cmap').value = 'rdbu';
         v.update();
@@ -365,10 +384,22 @@
     history.replaceState(null, '', query());
   }
 
-  $<HTMLInputElement>('gene').addEventListener('change', (e) => colorByGene((e.target as HTMLInputElement).value));
+  // Enter colors at once and the browser then fires change for the same text: color once
+  let enteredGene: string | null = null;
+  $<HTMLInputElement>('gene').addEventListener('change', (e) => {
+    const text = (e.target as HTMLInputElement).value, entered = enteredGene;
+    enteredGene = null;
+    if (text !== entered) colorByGene(text);
+  });
+  $<HTMLInputElement>('gene').addEventListener('input', () => { enteredGene = null; });
   $<HTMLInputElement>('gene').addEventListener('input', debounce((e: Event) => { if (v.slide.features.length > DATALIST_MAX) fillDatalist((e.target as HTMLInputElement).value); }, 150));
   $<HTMLSelectElement>('assay').onchange = (e) => switchAssay((e.target as HTMLSelectElement).value);
-  $<HTMLInputElement>('gene').addEventListener('keydown', (e) => { if (e.key === 'Enter') colorByGene((e.target as HTMLInputElement).value); });
+  $<HTMLInputElement>('gene').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const input = e.target as HTMLInputElement;
+    colorByGene(input.value);
+    enteredGene = input.value;  // as colorByGene left it (the feature's own spelling)
+  });
   $<HTMLSelectElement>('metric').onchange = (e) => {
     const key = (e.target as HTMLSelectElement).value;
     $<HTMLInputElement>('gene').value = '';
@@ -381,19 +412,24 @@
   // and matches the names (case, quotes, separators). A score can be saved under a label: kept as a small file with
   // the dataset and opened again without computing.
   interface SavedModule { id: string; name: string; method: string; assay: string; genes: string[]; missing: string[]; owner: string; ownerName?: string; created: number }
-  interface ModuleInfo { given: number; used: string[]; converted: Record<string, string>; missing: string[]; method: string; k?: number; controls?: number }
+  // used / missing / converted are a bounded sample; nUsed / nMissing / nConverted are the full counts (absent from older servers)
+  interface ModuleInfo { given: number; used: string[]; converted: Record<string, string>; missing: string[]; method: string; k?: number; controls?: number;
+    nUsed?: number; nMissing?: number; nConverted?: number }
   const MODULE_KEY = 'vizhub-module-genes';
   let savedModules: SavedModule[] = [];
   let lastModule: { genes: string; method: string } | null = null;
   const METHOD_LABEL: Record<string, string> = { auc: 'AUC', seurat: 'Seurat' };
   const headers = (json = false) => ({ ...(json ? { 'content-type': 'application/json' } : {}), ...(workspace() ? { 'x-vizhub-workspace': workspace()!.id } : {}) });
 
+  const nUsed = (info: ModuleInfo) => info.nUsed ?? info.used.length;
+
   function moduleNote(info: ModuleInfo) {
     const conv = Object.entries(info.converted);
-    const shown = (list: string[]) => esc(list.slice(0, 12).join(', ')) + (list.length > 12 ? ` +${list.length - 12}` : '');
-    return [`<b>${info.used.length} of ${info.given}</b> genes scored${info.method === 'auc' ? ` · AUC over each cell's top ${info.k} genes` : ` · ${info.controls} control genes`}`,
-      conv.length ? `<span class="warn">Matched by another spelling: ${esc(conv.slice(0, 10).map(([a, b]) => `${a} → ${b}`).join(', '))}${conv.length > 10 ? ` +${conv.length - 10}` : ''}</span>` : '',
-      info.missing.length ? `<span class="warn">Not in this dataset: ${shown(info.missing)}</span>` : ''].filter(Boolean).join('<br>');
+    const nConv = info.nConverted ?? conv.length, nMissing = info.nMissing ?? info.missing.length;
+    const shown = (list: string[], n: number) => esc(list.slice(0, 12).join(', ')) + (n > Math.min(12, list.length) ? ` +${n - Math.min(12, list.length)}` : '');
+    return [`<b>${nUsed(info)} of ${info.given}</b> genes scored${info.method === 'auc' ? ` · AUC over each cell's top ${info.k} genes` : ` · ${info.controls} control genes`}`,
+      nConv ? `<span class="warn">Matched by another spelling: ${esc(conv.slice(0, 10).map(([a, b]) => `${a} → ${b}`).join(', '))}${nConv > Math.min(10, conv.length) ? ` +${nConv - Math.min(10, conv.length)}` : ''}</span>` : '',
+      nMissing ? `<span class="warn">Not in this dataset: ${shown(info.missing, nMissing)}</span>` : ''].filter(Boolean).join('<br>');
   }
 
   async function scoreModule() {
@@ -419,11 +455,11 @@
         lastModule = { genes: text, method };
         $('module-save').hidden = false;
         const name = $<HTMLInputElement>('module-name');
-        if (!name.value) name.value = info.used.slice(0, 3).join(' ') + (info.used.length > 3 ? ' …' : '');
+        if (!name.value) name.value = info.used.slice(0, 3).join(' ') + (nUsed(info) > 3 ? ' …' : '');
         // a new, unsaved score: no saved one is selected
         $<HTMLSelectElement>('metric').value = '';
         document.querySelectorAll('[data-module].on').forEach((li) => li.classList.remove('on'));
-        await showModule(`${METHOD_LABEL[info.method] ?? info.method} score · ${info.used.slice(0, 4).join(', ')}${info.used.length > 4 ? ` +${info.used.length - 4}` : ''}`, values, info.method);
+        await showModule(`${METHOD_LABEL[info.method] ?? info.method} score · ${info.used.slice(0, 4).join(', ')}${nUsed(info) > Math.min(4, info.used.length) ? ` +${nUsed(info) - Math.min(4, info.used.length)}` : ''}`, values, info.method);
         break;
       }
     } catch (e) {
@@ -513,7 +549,8 @@
     v.norm = (e.target as HTMLSelectElement).value as 'log' | 'raw';
     if (v.colorBy.kind === 'gene') v.setColorBy({ ...v.colorBy });
   };
-  $<HTMLSelectElement>('cmap').onchange = (e) => { v.colormap = (e.target as HTMLSelectElement).value; v.update(); };
+  // a colormap picked by hand is kept, also when leaving the chromVAR view
+  $<HTMLSelectElement>('cmap').onchange = (e) => { v.colormap = (e.target as HTMLSelectElement).value; cmapBeforeChromvar = null; v.update(); };
   $<HTMLSelectElement>('below').onchange = (e) => { v.belowMin = (e.target as HTMLSelectElement).value as typeof v.belowMin; v.update(); };
   const setRange = (a: number, b: number) => { v.range = [Math.min(a, b), Math.max(a, b)]; debouncedUpdate(); };
   lo.onchange = () => setRange(+lo.value, v.range[1]);
@@ -537,7 +574,7 @@
       if (spec) {
         const counts = v.categoryCounts(spec.key, true), colors = v.catColors.get(spec.key)!;
         const top = counts.map((c, i) => [c, i]).filter(([c]) => c).sort((a, b) => b[0] - a[0]).slice(0, 8);
-        $('composition').innerHTML = top.map(([c, i]) => `<li><span style="background:${colors[i]};width:${(c / n) * 100}%"></span>
+        $('composition').innerHTML = top.map(([c, i]) => `<li><span style="background:${esc(colors[i])};width:${(c / n) * 100}%"></span>
           <em>${esc(spec.categories![i])}</em><b>${((c / n) * 100).toFixed(1)}%</b></li>`).join('');
       }
     }
@@ -567,7 +604,10 @@
     localStorage.setItem(storeKey('regions'), JSON.stringify([...rest, { name, cells: v.selectedIndices() }]));
     renderRegions();
   };
-  $('export').onclick = async () => save(await v.exportCsv(), `${projectId}_${slideId}${v.selection ? '_selection' : ''}.csv`);
+  $('export').onclick = async () => {
+    try { save(await v.exportCsv(), `${projectId}_${slideId}${v.selection ? '_selection' : ''}.csv`); }
+    catch (e) { toast(`Could not export the cells: ${esc((e as Error).message)}`); }
+  };
 
   // ------------------------------------------------------------- image channels
 
@@ -580,7 +620,7 @@
       // a brightfield image (H&E, IHC) is drawn in its own colors: no tint, but an opacity to see the spots over it
       return `<div class="channel" data-ch="${i}">
         <label class="check"><input type="checkbox" data-k="visible" ${s.visible ? 'checked' : ''}>
-          ${s.rgb ? '' : `<input type="color" value="${s.color}" data-k="color">`} ${esc(c.name)}</label>
+          ${s.rgb ? '' : `<input type="color" value="${esc(s.color)}" data-k="color">`} ${esc(c.name)}</label>
         <div class="ch-sliders">
           <label>Black <input type="range" min="0" max="254" value="${s.lo}" data-k="lo"></label>
           <label>White <input type="range" min="1" max="255" value="${s.hi}" data-k="hi"></label>
@@ -673,7 +713,7 @@
   document.querySelectorAll<HTMLButtonElement>('[data-shot]').forEach((b) => (b.onclick = async () => {
     const format = (b.dataset.shot || 'png') as 'png' | 'svg' | 'pdf';
     try {
-      const blob = format === 'png' ? await v.screenshot(ink) : await figureBlob(v.figureSvg(ink), format, { title: `${projectId} ${slideId}` });
+      const blob = format === 'png' ? await v.screenshot(ink) : await figureBlob(await v.figureSvg(ink), format, { title: `${projectId} ${slideId}` });
       save(blob, `${projectId}_${slideId}.${format}`);
     } catch (e) {
       toast(`Could not save the ${format.toUpperCase()}: ${esc((e as Error).message)}`);
@@ -792,7 +832,17 @@
     expr = mountExpression({ viewer: () => v, dataset: projectId, sample: () => slideId, headers, ink: () => ink, save,
       savedModules: () => savedModules.filter((m) => m.assay === v.slide.assay.key || v.slide.assays.length === 1), lastModule: () => lastModule });
     const exprRefresh = debounce(() => expr?.refresh(), 150);
-    v.onChange = () => { renderLegend(); renderScale(); renderRegions(); renderStatus(); panelRefresh(); exprRefresh(); };
+    v.onChange = () => {
+      // colored by something else than a chromVAR motif now: back to the colormap from before the motif
+      if (cmapBeforeChromvar !== null && !(v.colorBy.kind === 'gene' && v.slide.assay.type === 'chromvar')) {
+        v.colormap = cmapBeforeChromvar;
+        $<HTMLSelectElement>('cmap').value = cmapBeforeChromvar;
+        cmapBeforeChromvar = null;
+        v.update();  // calls this again
+        return;
+      }
+      renderLegend(); renderScale(); renderRegions(); renderStatus(); panelRefresh(); exprRefresh();
+    };
     // labels: a size (on), or minus the size last used (off)
     const lab = +(savedLabels() ?? -16);
     if (lab) $<HTMLInputElement>('label-size').value = String(Math.abs(lab));
@@ -843,10 +893,14 @@
       if (!p.mark || !p.locus) return;
       const locus = { chrom: p.locus.chrom, start: p.mark[0], end: p.mark[1] }, label = `Accessibility ${fmtLocus(locus)}`;
       $('status').textContent = `Loading ${label}…`;
-      const values = await atac.regionValues(locus);
-      $<HTMLInputElement>('gene').value = '';
-      $<HTMLSelectElement>('metric').value = '';
-      await v.setColorBy({ kind: 'values', label, values });
+      try {
+        const values = await atac.regionValues(locus);
+        $<HTMLInputElement>('gene').value = '';
+        $<HTMLSelectElement>('metric').value = '';
+        await v.setColorBy({ kind: 'values', label, values });
+      } catch (e) {
+        $('status').textContent = `Could not read ${label}: ${(e as Error).message}`;
+      }
     };
     $('atac-fold').onclick = () => {
       const folded = $('atac').classList.toggle('folded');

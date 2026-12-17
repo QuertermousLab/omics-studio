@@ -50,6 +50,8 @@ export function bulkPage(root: HTMLElement) {
     genome.querySelector<HTMLOptionElement>('option[value=hg19], option:nth-child(2)')!.disabled = assay === 'rnaseq';
     if (assay === 'rnaseq' && genome.value === 'hg19') genome.value = 'hg38';
     const chip = assay === 'chipseq' || assay === 'cutrun' || assay === 'cuttag';
+    // ChIPseq.sh -R / -T (CUT&RUN, CUT&Tag): paired-end reads and Bowtie2 only (it refuses -s and -c with them)
+    const cr = assay === 'cutrun' || assay === 'cuttag';
     $('[data-opts]', root).innerHTML = `
       <div class="wb-grid3">
         ${assay === 'rnaseq' ? `<label class="wb-check"><input type="checkbox" name="nextera" /> Nextera adapters <small class="muted">(TruSeq by default)</small></label>
@@ -57,8 +59,8 @@ export function bulkPage(root: HTMLElement) {
           <label class="wb-field"><span>Custom GTF</span><input class="input mono" name="gtf" placeholder="default: GENCODE of the genome" /></label>` : ''}
         ${assay !== 'rnaseq' ? `<label class="wb-field"><span>Aligner</span><select class="input" name="aligner">
             ${assay === 'chipseq' ? '<option value="">BWA mem</option><option value="bwa-aln">BWA aln (short reads)</option>' : assay === 'atacseq' ? '<option value="">Bowtie2</option>' : '<option value="">Bowtie2</option>'}
-            <option value="chromap">chromap (fast)</option></select></label>
-          <label class="wb-check"><input type="checkbox" name="single" /> Single-end reads</label>` : ''}
+            ${cr ? '' : '<option value="chromap">chromap (fast)</option>'}</select></label>
+          ${cr ? '' : '<label class="wb-check"><input type="checkbox" name="single" /> Single-end reads</label>'}` : ''}
         ${chip ? `<label class="wb-field"><span>Minimum MAPQ</span><input class="input" name="mapq" type="number" min="0" value="30" /></label>
           <label class="wb-check"><input type="checkbox" name="nextera" /> Force Nextera adapters</label>` : ''}
         <label class="wb-check"><input type="checkbox" name="continue" ${assay === 'rnaseq' ? 'disabled' : ''} /> Continue with the other samples when one fails</label>
@@ -134,6 +136,8 @@ export function bulkPage(root: HTMLElement) {
       const old = s.name;
       (s as any)[f] = t.type === 'checkbox' ? t.checked : t.value.trim();
       if (f === 'name') samples.forEach((x) => { if (x.control === old) x.control = s.name; });
+      // no longer a control, or left out: the samples it was the control of have none (as their select then shows)
+      if ((f === 'is_control' && !s.is_control) || (f === 'include' && s.include === false)) samples.forEach((x) => { if (x.control === s.name) x.control = ''; });
       if (f !== 'name' && f !== 'control') renderSamples(); else if (f === 'name') renderSamples();
       else renderComparisons();
     }
@@ -168,6 +172,8 @@ export function bulkPage(root: HTMLElement) {
   function params() {
     const chip = assay === 'chipseq' || assay === 'cutrun' || assay === 'cuttag';
     const included = samples.filter((s) => s.include !== false);
+    // only a control the sample's select can show: an included sample marked as a control
+    const controlOf = (s: Sample) => (!s.is_control && included.some((c) => c.is_control && c.name === s.control) ? s.control : '');
     return {
       assay, output: val('output'), genome: val('genome'), threads: +val('threads') || 8,
       paired: !checked('single') && included.every((s) => s.r2.length > 0),
@@ -177,7 +183,7 @@ export function bulkPage(root: HTMLElement) {
       macs2: assay === 'atacseq' ? val('macs2') : undefined,
       comparisons: assay === 'rnaseq' ? comparisons.filter((c) => c.on).map((c) => [c.a, c.b]) : [],
       peaks: chip ? { call: checked('peaks'), broad: val('peaktype') === 'broad', qvalue: val('qvalue'), broad_cutoff: val('broad_cutoff'), extra: val('macs_extra') } : undefined,
-      samples: samples.map((s) => ({ name: s.name, r1: s.r1, r2: s.r2, group: s.group, control: s.is_control ? '' : s.control, is_control: s.is_control, include: s.include !== false })),
+      samples: samples.map((s) => ({ name: s.name, r1: s.r1, r2: s.r2, group: s.group, control: controlOf(s), is_control: s.is_control, include: s.include !== false })),
     };
   }
   const guard = () => {

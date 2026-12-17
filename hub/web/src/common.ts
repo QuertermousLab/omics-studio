@@ -55,9 +55,9 @@ interface ChooserModule {
   selectWorkspace(id: string): Promise<Workspace>;
   watchWorkspace(currentId: () => string | null | undefined, onChange: (w: Workspace | null) => void): void;
 }
-const CHOOSER_URL = '/genome-canvas/workspace-chooser.mjs?v=20261113.1';
+const CHOOSER_URL = '/genome-canvas/workspace-chooser.mjs?v=20261217.1';
 // Figure export (SVG, PNG, vector PDF), shared with Genome Canvas and GREAT: also served by Genome Canvas.
-const FIGURE_URL = '/genome-canvas/figure-export.mjs?v=20261120.1';
+const FIGURE_URL = '/genome-canvas/figure-export.mjs?v=20261217.1';
 interface FigureModule { figureBlob(svg: string, format: string, options?: { scale?: number; title?: string }): Promise<Blob> }
 let figureModule: Promise<FigureModule> | null = null;
 /** An SVG figure as a file: "svg", "png" (at `scale`, transparent) or "pdf" (vector). */
@@ -216,6 +216,33 @@ export const fmtAgo = (sec: number) => {
 };
 
 export const fmtDuration = (sec: number) => (sec < 60 ? `${Math.round(sec)} s` : sec < 3600 ? `${Math.floor(sec / 60)} min ${Math.round(sec % 60)} s` : `${Math.floor(sec / 3600)} h ${Math.round((sec % 3600) / 60)} min`);
+
+/**
+ * Copy text to the clipboard; resolves false when the browser refused (the caller then shows the text to copy by
+ * hand). The site is served over plain HTTP, where navigator.clipboard does not exist (not a secure context): a
+ * hidden textarea and document.execCommand('copy') copy it there, as Genome Canvas's share link does.
+ */
+export async function copyText(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* refused: try the textarea */ }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0';
+  // inside an open modal dialog the rest of the page is inert: the textarea goes into the dialog
+  const dialogs = document.querySelectorAll('dialog[open]');
+  (dialogs[dialogs.length - 1] ?? document.body).append(ta);
+  const focused = document.activeElement as HTMLElement | null;
+  let ok = false;
+  try {
+    ta.select();
+    ok = document.execCommand('copy');
+  } catch { ok = false; }
+  ta.remove();
+  focused?.focus?.({ preventScroll: true });
+  return ok;
+}
 
 export function toast(html: string, ms = 5000) {
   let t = document.querySelector<HTMLElement>('[data-toast]');

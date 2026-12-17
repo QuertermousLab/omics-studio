@@ -5,7 +5,7 @@
   import { mountManager } from './manager';
   import { bindShared, sharedButton } from './shared';
   import { openReportsDialog } from './reports-dialog';
-  import { canvasGenome, canvasURL, enhancerArcTracks, geneLinks, region, listScreens, loadTests, PerturbSeq, SIGNIFICANT, type ProgramEffects, type Screen, type Test } from './crispr/data';
+  import { canvasGenome, canvasURL, enhancerArcTracks, geneLinks, region, listScreens, loadTests, PerturbSeq, screenFdr, significantAt, type ProgramEffects, type Screen, type Test } from './crispr/data';
   import { Scatter } from './crispr/plots';
   import { listProjects, type Project } from './spatial/data';
 
@@ -96,16 +96,16 @@
     const matches = (t: Test, q: string) => {
       if (!q) return true;
       const m = q.replace(/,/g, '').match(/^(chr\w+):(\d+)-(\d+)$/i);
-      if (m) return t.chrom === m[1] && t.end > +m[2] && t.start < +m[3];
+      if (m) return t.chrom?.toLowerCase() === m[1].toLowerCase() && t.end > +m[2] && t.start < +m[3];
       const s = q.toLowerCase();
-      return t.gene.toLowerCase() === s || t.gene.toLowerCase().startsWith(s) || key(t).includes(s) || t.set.toLowerCase().includes(s);
+      return t.gene.toLowerCase() === s || t.gene.toLowerCase().startsWith(s) || key(t).toLowerCase().includes(s) || t.set.toLowerCase().includes(s);
     };
 
     function render() {
       const q = $<HTMLInputElement>('q').value.trim(), sig = $<HTMLInputElement>('sig').checked;
       shown = tests.filter((t) => (!sig || t.significant) && matches(t, q)).sort((a, b) => b.nlog10p - a.nlog10p);
       if (sort.key) shown = sortBy(shown, sortValue[sort.key], sort.desc);
-      $('count').textContent = `${shown.length.toLocaleString()} of ${tests.length.toLocaleString()} tests · ${shown.filter((t) => t.significant).length} significant (FDR < ${screen.fdr ?? 0.1})`;
+      $('count').textContent = `${shown.length.toLocaleString()} of ${tests.length.toLocaleString()} tests · ${shown.filter((t) => t.significant).length} significant (FDR < ${screenFdr(screen)})`;
       $('table').innerHTML = `<thead><tr>${th('Enhancer', 'element', sort, 'Sort by enhancer')}${th('Gene', 'gene', sort, 'Sort by gene')}${
         th('log2FC', 'lfc', sort, 'Sort by log2 fold change')}${th('FDR', 'fdr', sort, 'Sort by FDR')}</tr></thead><tbody>${shown.slice(0, 400).map((t, i) =>
         `<tr data-i="${i}" class="${key(t) === selected ? 'on' : ''}${t.significant ? ' sig' : ''}"><td><span class="mono">${esc(key(t))}</span><br><span class="muted">${esc(t.set)}</span></td>
@@ -169,6 +169,8 @@
 
   async function perturbseq() {
     const ps = await new PerturbSeq(screen.base).load();
+    // significance as the screen was converted (its up / down counts and knockdown flags use the same FDR)
+    const fdr = screenFdr(screen), SIGNIFICANT = significantAt(fdr);
     const progData: Promise<ProgramEffects | null> = screen.programs
       ? fetch(screen.programs.url).then((r) => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null);
     const progSort: Sort = { key: 'fdr', desc: false };
@@ -184,7 +186,7 @@
     $('sig-label').textContent = 'Knockdown confirmed only';
     $('panel-b').hidden = false;
     $('title-a').textContent = 'Targets ranked by number of affected genes';
-    $('hint-a').textContent = 'genes with FDR < 0.1 · colored = target knockdown confirmed · click a point';
+    $('hint-a').textContent = `genes with FDR < ${fdr} · colored = target knockdown confirmed · click a point`;
 
     function renderList() {
       const q = $<HTMLInputElement>('q').value.trim().toLowerCase(), sig = $<HTMLInputElement>('sig').checked;
@@ -207,7 +209,7 @@
         label: (r) => { const t = T[rank[r]]; return `${t.name} · ${t.down} down, ${t.up} up · knockdown ${t.knockdown ? lfc(t.knockdown.log2fc) : '—'}`; },
         highlight: new Set(pos.has(current) ? [pos.get(current)!] : []),
         named: new Set(rank.slice(0, 8).map((_, r) => r)), name: (r) => T[rank[r]].name,
-        xLabel: 'Target rank', yLabel: 'Affected genes (FDR < 0.1)',
+        xLabel: 'Target rank', yLabel: `Affected genes (FDR < ${fdr})`,
       });
       plotA.onClick = (r) => r != null && selectTarget(rank[r]);
     }
@@ -249,11 +251,11 @@
           knockdown ${kd ? `log2FC ${lfc(kd.log2fc)}, FDR ${p10(kd.nlog10padj)} ${kd.significant ? '(confirmed)' : '(not significant)'}` : 'not tested'} ·
           ${t.tested.toLocaleString()} readout genes tested</p>
         <div class="btns">${linkButtons(t.name)}<button type="button" class="btn btn--light btn--sm" data-csv>Download all ${t.tested.toLocaleString()} results (CSV)</button></div>
-        <h4>${sig.length} affected genes (FDR < 0.1)</h4>
+        <h4>${sig.length} affected genes (FDR < ${fdr})</h4>
         ${sig.length ? `<div class="cx-table cx-table--short"><table class="table" data-deg><thead><tr>${th('Gene', 'gene', degSort, 'Sort by gene')}${
           th('log2FC', 'lfc', degSort, 'Sort by log2 fold change')}${th('FDR', 'fdr', degSort, 'Sort by FDR')}</tr></thead><tbody>
           ${sig.slice(0, 200).map((k) => `<tr data-g="${esc(ps.genes[e.index[k]])}"><td><b>${esc(ps.genes[e.index[k]])}</b></td><td>${lfc(e.log2fc[k])}</td><td>${p10(e.nlog10padj[k])}</td></tr>`).join('')}
-          </tbody></table></div>` : '<p class="muted">None at FDR < 0.1.</p>'}${programs}`;
+          </tbody></table></div>` : `<p class="muted">None at FDR < ${fdr}.</p>`}${programs}`;
       $('detail').querySelector('[data-programs]')?.addEventListener('click', (ev) => {
         if (resort(ev, progSort, { lfc: false })) renderTarget();
       });
@@ -311,7 +313,7 @@
       const max = Math.max(...Array.from(e.log2fc.slice(0, top), Math.abs), 0.01);
       const nsig = Array.from(e.nlog10padj).filter((v) => v >= SIGNIFICANT).length;
       box.innerHTML = `<h3>Which perturbations change ${esc(ps.genes[gi])}?</h3>
-        <p class="muted">${nsig} of ${n.toLocaleString()} targets change it at FDR < 0.1 · strongest ${top} shown · click a target</p>
+        <p class="muted">${nsig} of ${n.toLocaleString()} targets change it at FDR < ${fdr} · strongest ${top} shown · click a target</p>
         <div class="btns">${linkButtons(ps.genes[gi])}<button type="button" class="btn btn--light btn--sm" data-csv-gene>Download all ${n.toLocaleString()} results (CSV)</button></div>
         <table class="table cx-bars"><tbody>${Array.from({ length: top }, (_, k) => {
           const t = T[e.index[k]], v = e.log2fc[k], sigk = e.nlog10padj[k] >= SIGNIFICANT, w = (Math.abs(v) / max) * 50;
@@ -400,6 +402,7 @@
       analysis = analyses.find((a) => a.id === (params.get('a') ?? '')) ?? analyses[0];
       if (analysis.base) screen.base = analysis.base;
       if (analysis.method) screen.method = analysis.method;
+      if (analysis.fdr != null) screen.fdr = analysis.fdr;  // converted with its own threshold
       $('analyses').hidden = false;
       $('analyses').innerHTML = `<span class="muted">Analysis</span>${analyses.map((a) =>
         `<button type="button" class="cx-seg${a === analysis ? ' on' : ''}" data-a="${esc(a.id)}" aria-pressed="${a === analysis}" title="${esc(a.note)}">${esc(a.label)}</button>`).join('')}`;

@@ -201,11 +201,31 @@ export class Slide {
     return p;
   }
 
-  /** Per-cell expression: log-normalized (Seurat LogNormalize, scale 10,000) or raw counts. */
+  /** The current assay has a per-cell total column to log-normalize by (some slides of an older converter do not). */
+  get hasTotals() { return !!this.spec(this.assay.total ?? 'total_counts'); }
+
+  /** The current assay's per-cell totals, or null without a total column. A total stored as a category column (older
+   *  converters) is read from its category names, which are the numbers; its codes are not totals. */
+  totals(): ArrayLike<number> | null {
+    const s = this.spec(this.assay.total ?? 'total_counts');
+    if (!s) return null;
+    if (s.type !== 'category') return this.obs(s.key);
+    let t = this.categoryTotals.get(s.key);
+    if (!t) {
+      const values = (s.categories ?? []).map(Number);
+      t = Float32Array.from(this.obs(s.key), (c) => values[c]);  // a name that is no number: NaN, then 1 (below)
+      this.categoryTotals.set(s.key, t);
+    }
+    return t;
+  }
+  private categoryTotals = new Map<string, Float32Array>();
+
+  /** Per-cell expression: log-normalized (Seurat LogNormalize, scale 10,000) or raw counts; raw counts also in log mode
+   *  when the assay has no per-cell totals (hasTotals). */
   async expression(gene: string, mode: 'log' | 'raw') {
     const { idx, counts } = await this.geneCounts(gene);
     const out = new Float32Array(this.n);
-    const total = mode === 'log' && !this.floatValues ? this.obs(this.assay.total ?? 'total_counts') : null;
+    const total = mode === 'log' && !this.floatValues ? this.totals() : null;
     for (let i = 0; i < idx.length; i++) {
       const c = idx[i];
       out[c] = total ? Math.log1p((counts[i] / (total[c] || 1)) * 1e4) : counts[i];

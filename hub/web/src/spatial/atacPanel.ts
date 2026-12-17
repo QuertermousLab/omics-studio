@@ -116,7 +116,9 @@ export class AtacPanel {
         slot[c] = t;
         tracks.push({ name: spec.categories![c], color: colors[c], cells: counts[c], cov: new Float32Array(e.nBins), max: 0 });
       });
-      for (let i = 0; i < n; i++) if (!cropped || sel![i]) trackOf[i] = slot[codes[i]];
+      // the cells the counts above are of: in the crop and kept by the filters ("Keep only these cells")
+      const pass = v.passMask();
+      for (let i = 0; i < n; i++) if ((!cropped || sel![i]) && (!pass || pass[i])) trackOf[i] = slot[codes[i]];
     }
     let selTrack: Track | null = null;
     if (sel) {

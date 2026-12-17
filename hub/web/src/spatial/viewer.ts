@@ -7,6 +7,7 @@ import { TileLayer } from '@deck.gl/geo-layers';
 import { DataFilterExtension } from '@deck.gl/extensions';
 import { categoryColors, colormapLut, hexToRgb } from './colors';
 import type { Slide } from './data';
+import { esc } from '../common';
 
 export type ColorBy = { kind: 'group' } | { kind: 'obs'; key: string } | { kind: 'gene'; gene: string }
   /** values computed by the page, e.g. the accessibility of a genomic region (sparse like a gene) */
@@ -457,7 +458,8 @@ export class Viewer {
     const axis = tissue ? ['x_um', 'y_um'] : [1, 2].map((k) => `${emb.replace(/^X_/, '')}_${k}`);
     const spec = this.slide.spec(this.groupBy);
     const codes = spec ? this.slide.obs(this.groupBy) : null;
-    const valueName = this.colorBy.kind === 'gene' ? `${this.colorBy.gene}_${this.norm === 'log' ? 'lognorm' : 'counts'}`
+    // (log mode shows counts when the assay has no per-cell totals)
+    const valueName = this.colorBy.kind === 'gene' ? `${this.colorBy.gene}_${this.norm === 'log' && (this.slide.floatValues || this.slide.hasTotals) ? 'lognorm' : 'counts'}`
       : this.colorBy.kind === 'obs' ? this.colorBy.key : this.colorBy.kind === 'values' ? this.colorBy.label.replace(/[^\w.:-]+/g, '_') : null;
     const head = ['cell_id', ...axis, ...(spec ? [spec.key] : []), ...(valueName ? [valueName] : [])];
     const q = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
@@ -496,24 +498,17 @@ export class Viewer {
    * category labels and the scale bar as vector shapes and text (Arial), the morphology image as an embedded PNG.
    * Only the cells in view are written.
    */
-  figureSvg(ink: string) {
+  async figureSvg(ink: string) {
+    const parts: string[] = [];
+    // the image alone, read back from the canvas: the cell and label layers are hidden for one frame
+    const image = this.layers.some((l) => l.id === 'image') ? await this.imageFrame() : null;
     const canvas = this.deck.getCanvas()!;
     const W = canvas.clientWidth, H = canvas.clientHeight;
     const vp = this.deck.getViewports()[0];
-    const parts: string[] = [];
     const f = (x: number) => (Math.round(x * 100) / 100).toString();
     const hex = (c: ArrayLike<number>, i: number) => '#' + [c[i], c[i + 1], c[i + 2]].map((v) => v.toString(16).padStart(2, '0')).join('');
     const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
-    // the image alone, read back from the canvas: the cell and label layers are hidden for one frame
-    if (this.layers.some((l) => l.id === 'image')) {
-      this.deck.setProps({ layers: this.layers.map((l) => (l.id === 'image' ? l : l.clone({ visible: false }))) as never });
-      this.deck.redraw('figure');
-      const url = canvas.toDataURL('image/png');
-      this.deck.setProps({ layers: this.layers as never });
-      this.deck.redraw('figure');
-      parts.push(`<image x="0" y="0" width="${W}" height="${H}" preserveAspectRatio="none" href="${url}"/>`);
-    }
+    if (image) parts.push(`<image x="0" y="0" width="${W}" height="${H}" preserveAspectRatio="none" href="${image}"/>`);
 
     const pos = this.layoutPos, col = this.colors, fil = this.filter, n = this.slide.n;
     const spatial = this.layout === 'spatial';
@@ -577,6 +572,45 @@ export class Viewer {
     }
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">\n${parts.join('\n')}\n</svg>\n`;
   }
+
+  /** layers are being swapped for an image-only frame (imageFrame): render() keeps its layers until it ends */
+  private capturing = false;
+
+  /**
+   * A frame with the image layer only, as a PNG data URL. deck.gl applies a new layer list on its next animation frame
+   * (Deck.setProps only queues it; redraw() would draw the old layers), so the canvas is read in that frame's
+   * onAfterRender, while the drawing buffer still holds it. The normal layers come back afterwards, also on failure.
+   */
+  private imageFrame(): Promise<string> {
+    // one capture at a time (a second export while one runs gets the same frame)
+    return (this.imageCapture ??= new Promise<string>((resolve, reject) => {
+      const canvas = this.deck.getCanvas()!, before = this.deck.props.onAfterRender;
+      let timer = 0, finished = false;
+      const finish = (url: string | null, error?: Error) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        this.capturing = false;
+        this.render();  // the normal layers (new instances of them), as they are now
+        this.deck.setProps({ onAfterRender: before });
+        if (url) resolve(url); else reject(error ?? new Error('The image could not be read'));
+      };
+      this.capturing = true;
+      this.deck.setProps({
+        layers: this.layers.map((l) => (l.id === 'image' ? l : l.clone({ visible: false }))) as never,
+        onAfterRender: (context) => {
+          before?.(context);
+          let url: string | null = null, error: Error | undefined;
+          try { url = canvas.toDataURL('image/png'); } catch (e) { error = e as Error; }
+          // put the layers back once deck.gl has finished this frame
+          queueMicrotask(() => finish(url, error));
+        },
+      });
+      // no frame comes while the page is hidden
+      timer = window.setTimeout(() => finish(null, new Error('The plot was not drawn; try again with the window in front')), 5000);
+    }).finally(() => { this.imageCapture = null; }));
+  }
+  private imageCapture: Promise<string> | null = null;
 
   // ------------------------------------------------------------- image
 
@@ -798,7 +832,7 @@ export class Viewer {
     }
 
     this.layers = layers as never;
-    this.deck.setProps({ layers: layers as never });
+    if (!this.capturing) this.deck.setProps({ layers: layers as never });
     this.updateScalebar();
   }
 
@@ -839,11 +873,12 @@ export class Viewer {
     const i = info.layer.id === 'cells' && this.order ? this.order[info.index] : info.index;
     const spec = this.slide.spec(this.groupBy);
     const parts: string[] = [];
-    if (this.ids) parts.push(`<b>${this.ids[i]}</b>`);
-    if (spec) parts.push(`${spec.label}: ${spec.categories![this.slide.obs(this.groupBy)[i]]}`);
+    // deck.gl puts `html` into innerHTML: cell ids, annotation and score names come from the data and other users
+    if (this.ids) parts.push(`<b>${esc(this.ids[i])}</b>`);
+    if (spec) parts.push(`${esc(spec.label)}: ${esc(spec.categories![this.slide.obs(this.groupBy)[i]])}`);
     if (this.values && this.colorBy.kind !== 'group') {
       const name = this.valueLabel();
-      parts.push(`${name}: ${+this.values[i].toFixed(3)}`);
+      parts.push(`${esc(name)}: ${+this.values[i].toFixed(3)}`);
     }
     return { html: parts.join('<br>'), className: 'sv-tooltip' };
   }

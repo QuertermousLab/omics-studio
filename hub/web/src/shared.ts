@@ -237,12 +237,13 @@ async function refresh() {
 async function addSelected() {
   if (!dlg || !current) return;
   if (!(await requireWorkspace())) return;
-  const keys = [...selected], button = dlg.querySelector<HTMLButtonElement>('[data-sh-add]')!;
+  const keys = [...selected], button = dlg.querySelector<HTMLButtonElement>('[data-sh-add]')!, { kind } = current;
   button.disabled = true;
   const added: Added[] = [], failed: string[] = [];
   for (const key of keys) {
     try {
-      const r = await api<{ dataset: Added }>('/hub/api/library/add', { method: 'POST', body: { key } });
+      // the viewer it is added for: a dataset with tissue coordinates and an embedding is registered as this kind
+      const r = await api<{ dataset: Added }>('/hub/api/library/add', { method: 'POST', body: { key, kind } });
       added.push(r.dataset);
     } catch (e) { failed.push(`${entries.find((x) => x.key === key)?.title ?? key}: ${(e as Error).message}`); }
   }

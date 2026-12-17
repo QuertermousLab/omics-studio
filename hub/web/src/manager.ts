@@ -3,7 +3,7 @@
 // browser with format detection and conversion options. Datasets belong to the Genome Canvas workspace
 // that added them; other workspaces neither see nor change them (their links still open). "Shared datasets" (a
 // button by the datasets, also #shared) opens the lab's shared library (shared.ts) to add others' datasets in one click.
-import { api, chooseWorkspace, esc, fmtAgo, fmtBytes, fmtDuration, loadWorkspace, onWorkspace, toast, workspace } from './common';
+import { api, chooseWorkspace, copyText, esc, fmtAgo, fmtBytes, fmtDuration, loadWorkspace, onWorkspace, toast, workspace } from './common';
 import { openReportsDialog } from './reports-dialog';
 import { bindShared, openShared, sharedButton, showCount } from './shared';
 
@@ -231,7 +231,8 @@ export function mountManager(root: HTMLElement, kind: Kind) {
       return;
     }
     if (btn.dataset.act === 'copy') {
-      navigator.clipboard?.writeText(d.publicUrl).then(() => toast(`Copied <span class="mono">${esc(d.publicUrl)}</span>`, 2500)).catch(() => prompt('Copy:', d.publicUrl));
+      if (await copyText(d.publicUrl)) toast(`Copied <span class="mono">${esc(d.publicUrl)}</span>`, 2500);
+      else prompt('Copy:', d.publicUrl);
     }
     if (btn.dataset.act === 'rename') {
       const title = prompt('Dataset name', d.title)?.trim();
@@ -312,6 +313,8 @@ export function mountManager(root: HTMLElement, kind: Kind) {
   }
 
   $('cq').addEventListener('input', renderCombine);
+  // Enter in the filter only filters: it must not submit the form (that would create the dataset half-picked)
+  $('cq').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
   $('pool').addEventListener('click', (e) => {
     const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-ds]');
     if (!b) return;
@@ -386,20 +389,27 @@ export function mountManager(root: HTMLElement, kind: Kind) {
 
   async function loadJobs() {
     if (!workspace()) return;
-    const before = new Map(jobs.map((j) => [j.id, j.status]));
-    const list = await api<Job[]>(`/hub/api/jobs?kind=${kind}`);
-    await Promise.all(list.filter((j) => openLogs.has(j.id)).map(async (j) => { j.log = (await api<Job>(`/hub/api/jobs/${j.id}?log=80`)).log; }));
-    jobs = list;
-    renderJobs();
-    const finished = jobs.filter((j) => before.get(j.id) && before.get(j.id) !== j.status && !['queued', 'running'].includes(j.status));
-    for (const j of finished) {
-      if (j.status === 'done') toast(`<b>${esc(j.title)}</b> is ready · <a href="${esc(j.url!)}">open it</a>`, 10000);
-      else if (j.status === 'failed') toast(`<b>${esc(j.title)}</b> failed: ${esc(j.message)}`, 10000);
+    let ok = false;
+    try {
+      const before = new Map(jobs.map((j) => [j.id, j.status]));
+      const list = await api<Job[]>(`/hub/api/jobs?kind=${kind}`);
+      await Promise.all(list.filter((j) => openLogs.has(j.id)).map(async (j) => { j.log = (await api<Job>(`/hub/api/jobs/${j.id}?log=80`)).log; }));
+      jobs = list;
+      renderJobs();
+      const finished = jobs.filter((j) => before.get(j.id) && before.get(j.id) !== j.status && !['queued', 'running'].includes(j.status));
+      for (const j of finished) {
+        if (j.status === 'done') toast(`<b>${esc(j.title)}</b> is ready · <a href="${esc(j.url!)}">open it</a>`, 10000);
+        else if (j.status === 'failed') toast(`<b>${esc(j.title)}</b> failed: ${esc(j.message)}`, 10000);
+      }
+      if (finished.length) { loadDatasets(); if (selected) inspect(selected); }
+      ok = true;
+    } finally {
+      // always poll again (a failed request, e.g. while the hub restarts, must not end the live progress): soon while
+      // a conversion runs, slower when none does or the request failed; one timer at a time
+      const active = ok && jobs.some((j) => j.status === 'running' || j.status === 'queued');
+      clearTimeout(polling);
+      polling = window.setTimeout(() => loadJobs().catch(() => {}), active ? 1500 : 15000);
     }
-    if (finished.length) { loadDatasets(); if (selected) inspect(selected); }
-    const active = jobs.some((j) => j.status === 'running' || j.status === 'queued');
-    clearTimeout(polling);
-    polling = window.setTimeout(() => loadJobs().catch(() => {}), active ? 1500 : 15000);
   }
 
   $('jobs').addEventListener('click', async (e) => {
@@ -634,7 +644,7 @@ export function mountManager(root: HTMLElement, kind: Kind) {
 
   // ---------------------------------------------------------------- start
   $('choose').onclick = () => chooseWorkspace();
-  let browsed = false;
+  let browsed = false, sharedFromHash = false;
   async function show() {
     const ws = workspace();
     $('gate').hidden = !!ws;
@@ -645,7 +655,8 @@ export function mountManager(root: HTMLElement, kind: Kind) {
     jobs = [];
     await Promise.all([loadDatasets().catch((e) => { $('table').innerHTML = `<tbody><tr><td class="empty err">${esc(e.message)}</td></tr></tbody>`; }), loadJobs().catch(() => {})]);
     // ?combine=1 / ?edit=<dataset>: open the samples dialog (the Mac app's "Combine Datasets…" / "Edit Samples…")
-    if (location.hash === '#shared') openShared(kind, sharedOpts);  // a link to the list (e.g. from the Mac app)
+    // a link to the list (e.g. from the Mac app): opened once, not again on every workspace switch
+    if (location.hash === '#shared' && !sharedFromHash) { sharedFromHash = true; openShared(kind, sharedOpts); }
     if (params.has('combine') || params.has('edit')) {
       const d = datasets.find((x) => x.id === params.get('edit'));
       if (params.has('combine') || d) openCombine(d ?? null);

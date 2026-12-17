@@ -12,7 +12,10 @@ export const CATEGORY_COLORS = [
 export const NA_COLOR = '#555b61';
 
 export const hexToRgb = (hex: string): RGB => {
-  const v = parseInt(hex.replace('#', ''), 16);
+  // #rrggbb, also the short #rgb / #rgba and #rrggbbaa forms (alpha ignored), as the legend's CSS reads them
+  let h = hex.trim().replace(/^#/, '');
+  if (h.length === 3 || h.length === 4) h = [...h.slice(0, 3)].map((c) => c + c).join('');
+  const v = parseInt(h.slice(0, 6), 16);
   return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
 };
 export const rgbToHex = ([r, g, b]: RGB) => '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
