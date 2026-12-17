@@ -47,12 +47,25 @@ function ldMetadataField(feature, name) {
   return value && !/^(?:\.|na|nan|null)$/i.test(String(value).trim()) ? value : undefined;
 }
 
+// A P value below the smallest double (e.g. 1e-330) reads as 0: the file's own -log10 P column (names that say
+// "negative log", as tools/gwas_catalog_to_track.py writes) gives its height, else it is drawn at this cap,
+// the same as LocusCompare's. An empty P field also reads as 0 and stays undrawn.
+export const MAX_NEG_LOG10_P = 320;
+const NEG_LOG10_P_FIELDS = ["neg_log_pvalue", "neg_log10_p", "minus_log10_p", "mlog10p", "association_neg_log_pvalue"];
+const P_VALUE_FIELDS = ["p", "pval", "pvalue", "p-value", "p.value"];  // the header names IGV's GWAS parser reads P from
+
 export function manhattanValue(track, feature) {
   const property = track?.valueProperty || "value";
   const raw = Number(feature?.[property]);
   if (!Number.isFinite(raw)) return Number.NaN;
   if (track?.posteriorProbability) return raw;
-  if (raw <= 0) return Number.NaN;
+  if (raw < 0) return Number.NaN;
+  if (raw === 0) {
+    const logP = numericFeatureField(feature, NEG_LOG10_P_FIELDS);
+    if (Number.isFinite(logP) && logP > 0) return logP;
+    const text = String(featureField(feature, P_VALUE_FIELDS) ?? "").trim();
+    return text !== "" && Number(text) === 0 ? MAX_NEG_LOG10_P : Number.NaN;
+  }
   return -Math.log10(raw);
 }
 
@@ -267,7 +280,15 @@ function ensureTrackRange(track) {
   return normalized;
 }
 
-function drawHorizontalGuides(context, width, height, dataRange) {
+// The part of the canvas in view. On screen IGV draws a tile three viewports wide, placed pixelShift pixels left of
+// the viewport (shift() updates it when the tile is panned and redrawn); an export draws the viewport alone.
+function visibleSpan(options) {
+  const left = -(Number(options.pixelShift ?? options.pixelXOffset) || 0);
+  const width = Number(options.viewportWidth) || options.pixelWidth;
+  return { left, width };
+}
+
+function drawHorizontalGuides(context, width, height, dataRange, visible = { left: 0, width }) {
   const minimum = Number(dataRange?.min);
   const maximum = Number(dataRange?.max);
   if (!Number.isFinite(minimum) || !Number.isFinite(maximum) || maximum <= minimum) return;
@@ -297,8 +318,9 @@ function drawHorizontalGuides(context, width, height, dataRange) {
   context.fillStyle = canvasTheme().thresholdText;
   context.font = "600 10px Arial, sans-serif";
   context.textAlign = "right";
-  const labelX = width >= 210 ? width - 128 : width - 7;
-  context.fillText("P = 5×10⁻⁸", Math.max(72, labelX), Math.max(11, y - 4));
+  // right-aligned in view, left of the LD legend
+  const labelX = visible.width >= 210 ? visible.width - 128 : visible.width - 7;
+  context.fillText("P = 5×10⁻⁸", visible.left + Math.max(72, labelX), Math.max(11, y - 4));
   context.restore();
 }
 
@@ -345,11 +367,12 @@ function featureLabel(feature) {
   return feature?.chr && Number.isFinite(feature?.start) ? `${feature.chr}:${feature.start + 1}` : "";
 }
 
-function drawLeadLabel(context, feature, value, width) {
+function drawLeadLabel(context, feature, value, visible) {
   const label = featureLabel(feature);
   if (!label || value < GENOME_WIDE_THRESHOLD) return;
-  const maximumX = width >= 210 ? width - 148 : width - 42;
-  const x = clamp(feature.px, 42, Math.max(42, maximumX));
+  const { left, width } = visible;
+  const maximumX = left + (width >= 210 ? width - 148 : width - 42);
+  const x = clamp(feature.px, left + 42, Math.max(left + 42, maximumX));
   const y = Math.max(13, feature.py - 9);
   context.save();
   context.font = "600 11px Arial, sans-serif";
@@ -468,7 +491,8 @@ function drawManhattan(track, options) {
     context.fillRect(0, 0, options.pixelWidth, options.pixelHeight);
     context.restore();
   }
-  drawHorizontalGuides(context, options.pixelWidth, height, range);
+  const visible = visibleSpan(options);
+  drawHorizontalGuides(context, options.pixelWidth, height, range, visible);
 
   const bpEnd = options.bpStart + options.pixelWidth * options.bpPerPixel + 1;
   let leadFeature;
@@ -486,6 +510,8 @@ function drawManhattan(track, options) {
     drawPoint(context, x, y, style, manhattanShape(feature, isReference), Number.isFinite(options.alpha) ? options.alpha : 0.92);
     feature.px = x;
     feature.py = y;
+    // the labeled lead is the one in view, as in an export
+    if (x < visible.left || x > visible.left + visible.width) continue;
     const recordType = String(featureField(feature, ["record_type"]) || "").toLowerCase();
     const currentIsReference = leadFeature?.genomeCanvasIsLDReference === true;
     if (recordType !== "proxy" && ((isReference && !currentIsReference) || (isReference === currentIsReference && value > leadValue))) {
@@ -494,7 +520,7 @@ function drawManhattan(track, options) {
     }
   }
 
-  if (leadFeature) drawLeadLabel(context, leadFeature, leadValue, options.pixelWidth);
+  if (leadFeature) drawLeadLabel(context, leadFeature, leadValue, visible);
   context.save();
   context.strokeStyle = canvasTheme().axisLine;
   context.lineWidth = 1;

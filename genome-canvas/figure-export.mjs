@@ -113,17 +113,37 @@ export function parseSvg(text) {
 
 // ------------------------------------------------------------------ styles
 
+// all 148 CSS named colors (CSS Color Level 4); transparent and currentColor are handled by the callers
 const NAMED = {
-  black: "000000", white: "ffffff", red: "ff0000", green: "008000", blue: "0000ff", gray: "808080", grey: "808080",
-  silver: "c0c0c0", maroon: "800000", purple: "800080", fuchsia: "ff00ff", magenta: "ff00ff", lime: "00ff00", olive: "808000",
-  yellow: "ffff00", navy: "000080", teal: "008080", aqua: "00ffff", cyan: "00ffff", orange: "ffa500", lightgray: "d3d3d3",
-  lightgrey: "d3d3d3", darkgray: "a9a9a9", darkgrey: "a9a9a9", dimgray: "696969", dimgrey: "696969", gainsboro: "dcdcdc",
-  whitesmoke: "f5f5f5", steelblue: "4682b4", darkblue: "00008b", darkred: "8b0000", darkgreen: "006400", brown: "a52a2a",
-  pink: "ffc0cb", gold: "ffd700", indigo: "4b0082", violet: "ee82ee", salmon: "fa8072", tomato: "ff6347", coral: "ff7f50",
-  crimson: "dc143c", orchid: "da70d6", tan: "d2b48c", khaki: "f0e68c", lightblue: "add8e6", skyblue: "87ceeb",
-  royalblue: "4169e1", slategray: "708090", slategrey: "708090", firebrick: "b22222", forestgreen: "228b22",
-  seagreen: "2e8b57", darkorange: "ff8c00", chocolate: "d2691e", sienna: "a0522d", turquoise: "40e0d0",
-  lightgreen: "90ee90", limegreen: "32cd32", darkviolet: "9400d3", deepskyblue: "00bfff", dodgerblue: "1e90ff",
+  aliceblue: "f0f8ff", antiquewhite: "faebd7", aqua: "00ffff", aquamarine: "7fffd4", azure: "f0ffff", beige: "f5f5dc",
+  bisque: "ffe4c4", black: "000000", blanchedalmond: "ffebcd", blue: "0000ff", blueviolet: "8a2be2", brown: "a52a2a",
+  burlywood: "deb887", cadetblue: "5f9ea0", chartreuse: "7fff00", chocolate: "d2691e", coral: "ff7f50",
+  cornflowerblue: "6495ed", cornsilk: "fff8dc", crimson: "dc143c", cyan: "00ffff", darkblue: "00008b",
+  darkcyan: "008b8b", darkgoldenrod: "b8860b", darkgray: "a9a9a9", darkgreen: "006400", darkgrey: "a9a9a9",
+  darkkhaki: "bdb76b", darkmagenta: "8b008b", darkolivegreen: "556b2f", darkorange: "ff8c00", darkorchid: "9932cc",
+  darkred: "8b0000", darksalmon: "e9967a", darkseagreen: "8fbc8f", darkslateblue: "483d8b", darkslategray: "2f4f4f",
+  darkslategrey: "2f4f4f", darkturquoise: "00ced1", darkviolet: "9400d3", deeppink: "ff1493", deepskyblue: "00bfff",
+  dimgray: "696969", dimgrey: "696969", dodgerblue: "1e90ff", firebrick: "b22222", floralwhite: "fffaf0",
+  forestgreen: "228b22", fuchsia: "ff00ff", gainsboro: "dcdcdc", ghostwhite: "f8f8ff", gold: "ffd700",
+  goldenrod: "daa520", gray: "808080", green: "008000", greenyellow: "adff2f", grey: "808080", honeydew: "f0fff0",
+  hotpink: "ff69b4", indianred: "cd5c5c", indigo: "4b0082", ivory: "fffff0", khaki: "f0e68c", lavender: "e6e6fa",
+  lavenderblush: "fff0f5", lawngreen: "7cfc00", lemonchiffon: "fffacd", lightblue: "add8e6", lightcoral: "f08080",
+  lightcyan: "e0ffff", lightgoldenrodyellow: "fafad2", lightgray: "d3d3d3", lightgreen: "90ee90", lightgrey: "d3d3d3",
+  lightpink: "ffb6c1", lightsalmon: "ffa07a", lightseagreen: "20b2aa", lightskyblue: "87cefa",
+  lightslategray: "778899", lightslategrey: "778899", lightsteelblue: "b0c4de", lightyellow: "ffffe0", lime: "00ff00",
+  limegreen: "32cd32", linen: "faf0e6", magenta: "ff00ff", maroon: "800000", mediumaquamarine: "66cdaa",
+  mediumblue: "0000cd", mediumorchid: "ba55d3", mediumpurple: "9370db", mediumseagreen: "3cb371",
+  mediumslateblue: "7b68ee", mediumspringgreen: "00fa9a", mediumturquoise: "48d1cc", mediumvioletred: "c71585",
+  midnightblue: "191970", mintcream: "f5fffa", mistyrose: "ffe4e1", moccasin: "ffe4b5", navajowhite: "ffdead",
+  navy: "000080", oldlace: "fdf5e6", olive: "808000", olivedrab: "6b8e23", orange: "ffa500", orangered: "ff4500",
+  orchid: "da70d6", palegoldenrod: "eee8aa", palegreen: "98fb98", paleturquoise: "afeeee", palevioletred: "db7093",
+  papayawhip: "ffefd5", peachpuff: "ffdab9", peru: "cd853f", pink: "ffc0cb", plum: "dda0dd", powderblue: "b0e0e6",
+  purple: "800080", rebeccapurple: "663399", red: "ff0000", rosybrown: "bc8f8f", royalblue: "4169e1",
+  saddlebrown: "8b4513", salmon: "fa8072", sandybrown: "f4a460", seagreen: "2e8b57", seashell: "fff5ee",
+  sienna: "a0522d", silver: "c0c0c0", skyblue: "87ceeb", slateblue: "6a5acd", slategray: "708090", slategrey: "708090",
+  snow: "fffafa", springgreen: "00ff7f", steelblue: "4682b4", tan: "d2b48c", teal: "008080", thistle: "d8bfd8",
+  tomato: "ff6347", turquoise: "40e0d0", violet: "ee82ee", wheat: "f5deb3", white: "ffffff", whitesmoke: "f5f5f5",
+  yellow: "ffff00", yellowgreen: "9acd32",
 };
 
 /** CSS color -> [r, g, b, a] with r, g, b, a in 0..1; null for none / transparent / unknown paint. */
@@ -400,6 +420,51 @@ function segmentsToOps(segments, matrix) {
   return out.join("\n");
 }
 
+/** The tight bounding box [x0, y0, x1, y1] of absolute segments (curve extrema included), or null when empty. */
+function segmentsBBox(segments) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, px = 0, py = 0;
+  const add = (x, y) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); };
+  // the t in (0, 1) where one coordinate of a cubic Bezier has a zero derivative
+  const extrema = (a, b, c, d) => {
+    const qa = -a + 3 * b - 3 * c + d, qb = 2 * (a - 2 * b + c), qc = b - a, out = [];
+    if (Math.abs(qa) < 1e-12) { if (Math.abs(qb) > 1e-12) out.push(-qc / qb); }
+    else {
+      const disc = qb * qb - 4 * qa * qc;
+      if (disc >= 0) { const r = Math.sqrt(disc); out.push((-qb + r) / (2 * qa), (-qb - r) / (2 * qa)); }
+    }
+    return out.filter((t) => t > 0 && t < 1);
+  };
+  const at = (a, b, c, d, t) => { const u = 1 - t; return u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d; };
+  for (const s of segments) {
+    if (s[0] === "M" || s[0] === "L") { add(s[1], s[2]); px = s[1]; py = s[2]; }
+    else if (s[0] === "C") {
+      for (const t of [...extrema(px, s[1], s[3], s[5]), ...extrema(py, s[2], s[4], s[6])]) add(at(px, s[1], s[3], s[5], t), at(py, s[2], s[4], s[6], t));
+      add(s[5], s[6]); px = s[5]; py = s[6];
+    }
+  }
+  return x0 <= x1 && y0 <= y1 ? [x0, y0, x1, y1] : null;
+}
+
+function invert(m) {
+  const [a, b, c, d, e, f] = m, det = a * d - b * c;
+  return det ? [d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det] : null;
+}
+
+/** A PDF function (type 2, or type 3 stitching type 2 pieces) through stops [{offset, value: [..]}] over [0, 1]. */
+function stopsFunction(stops) {
+  const all = [...stops];
+  if (all[0].offset > 0) all.unshift({ ...all[0], offset: 0 });
+  if (all[all.length - 1].offset < 1) all.push({ ...all[all.length - 1], offset: 1 });
+  const pieces = [];
+  for (let i = 0; i + 1 < all.length; i++) {
+    // a hard stop has no piece (compared as written, so that the Bounds stay increasing)
+    if (Number(fmt(all[i + 1].offset)) > Number(fmt(all[i].offset))) pieces.push({ from: all[i], to: all[i + 1] });
+  }
+  const fn = (p) => `<< /FunctionType 2 /Domain [0 1] /C0 [${p.from.value.map(fmt).join(" ")}] /C1 [${p.to.value.map(fmt).join(" ")}] /N 1 >>`;
+  if (pieces.length === 1) return fn(pieces[0]);
+  return `<< /FunctionType 3 /Domain [0 1] /Functions [${pieces.map(fn).join(" ")}] /Bounds [${pieces.slice(1).map((p) => fmt(p.from.offset)).join(" ")}] /Encode [${pieces.map(() => "0 1").join(" ")}] >>`;
+}
+
 const pdfString = (bytes) => "(" + bytes.replace(/[\\()]/g, "\\$&").replace(/\r/g, "\\r") + ")";
 
 class Writer {
@@ -410,6 +475,8 @@ class Writer {
     this.gstates = new Map();
     this.usedFonts = new Set();
     this.usedImages = new Set();
+    this.shadings = new Map();  // shading dictionary -> name
+    this.masks = new Map();     // soft mask key -> { name, bbox, shading }
     this.depth = 0;
   }
 
@@ -440,6 +507,84 @@ class Writer {
     const color = parseColor(v);
     if (!color) return null;
     return [color[0], color[1], color[2], color[3] * clamp01(parseFloat(style[opacityKey])) * style.alpha];
+  }
+
+  shading(dict) {
+    if (!this.shadings.has(dict)) this.shadings.set(dict, `Sh${this.shadings.size + 1}`);
+    return this.shadings.get(dict);
+  }
+
+  /**
+   * A fill with a linear gradient as content operators (the shape's path must be set as the clip first): the
+   * gradient's matrix, a graphics state for its opacity and an axial shading with its stops. [] when it paints
+   * nothing; null when it is not a linear gradient this writer draws as a shading (radial gradients, reflect or repeat,
+   * fewer than two stops, a zero-length vector or an empty box): those are painted flat by paint().
+   */
+  linearGradient(value, style, segments, viewport) {
+    const url = String(value || "").trim().match(/^url\(\s*['"]?#([^'")]+)['"]?\s*\)/);
+    const node = url && this.ids.get(url[1]);
+    if (!node || node.name !== "linearGradient") return null;
+    // attributes and stops can come from the gradients it refers to (href)
+    const attrs = {};
+    let stops = null;
+    for (let n = node, depth = 0; n && depth < 10; depth++) {
+      if (n.name !== "linearGradient" && n.name !== "radialGradient") break;
+      const keys = n.name === "linearGradient" ? ["x1", "y1", "x2", "y2"] : [];
+      for (const key of [...keys, "gradientUnits", "gradientTransform", "spreadMethod"]) if (attrs[key] === undefined && n.attrs[key] !== undefined) attrs[key] = n.attrs[key];
+      if (!stops) { const own = n.children.filter((c) => c.name === "stop"); if (own.length) stops = own; }
+      const href = n.attrs.href ?? n.attrs["xlink:href"] ?? "";
+      n = href.startsWith("#") ? this.ids.get(href.slice(1)) : null;
+    }
+    if (!stops || stops.length < 2 || (attrs.spreadMethod && attrs.spreadMethod.trim() !== "pad")) return null;
+    let last = 0;
+    const read = stops.map((stop) => {
+      const st = computeStyle(stop, { ...DEFAULT_STYLE, fontPx: 16 });
+      const o = String(stop.attrs.offset ?? "0").trim();
+      last = Math.max(last, Math.max(0, Math.min(1, o.endsWith("%") ? parseFloat(o) / 100 : parseFloat(o))) || 0);
+      const color = parseColor(st["stop-color"] === "currentColor" ? style.color : st["stop-color"] || "black") || [0, 0, 0, 0];
+      return { offset: last, rgb: color.slice(0, 3), alpha: color[3] * clamp01(parseFloat(st["stop-opacity"] ?? "1")) };
+    });
+    let matrix = IDENTITY;
+    let x1, y1, x2, y2;
+    if ((attrs.gradientUnits || "").trim() === "userSpaceOnUse") {
+      const L = (key, def, of) => length(attrs[key] ?? def, style.fontPx, of);
+      x1 = L("x1", "0%", viewport.w); y1 = L("y1", "0%", viewport.h); x2 = L("x2", "100%", viewport.w); y2 = L("y2", "0%", viewport.h);
+    } else {
+      const box = segmentsBBox(segments);
+      if (!box || !(box[2] > box[0]) || !(box[3] > box[1])) return null;
+      matrix = [box[2] - box[0], 0, 0, box[3] - box[1], box[0], box[1]];
+      const F = (key, def) => { const v = String(attrs[key] ?? def).trim(); return v.endsWith("%") ? parseFloat(v) / 100 : parseFloat(v) || 0; };
+      x1 = F("x1", "0"); y1 = F("y1", "0"); x2 = F("x2", "1"); y2 = F("y2", "0");
+    }
+    if (attrs.gradientTransform) matrix = multiply(matrix, parseTransform(attrs.gradientTransform));
+    const inverse = invert(matrix);
+    if (!inverse || (x1 === x2 && y1 === y2) || ![x1, y1, x2, y2].every(Number.isFinite)) return null;
+    const alpha = clamp01(parseFloat(style["fill-opacity"])) * style.alpha;
+    const peak = Math.max(...read.map((s) => s.alpha));
+    if (!(alpha * peak > 0)) return [];
+    const axial = (space, fn) => `<< /ShadingType 2 /ColorSpace /${space} /Coords [${[x1, y1, x2, y2].map(fmt).join(" ")}] /Function ${fn} /Extend [true true] >>`;
+    const ops = [`${matrix.map(fmt).join(" ")} cm`];
+    if (read.every((s) => s.alpha === read[0].alpha)) {
+      if (alpha * read[0].alpha < 1) ops.push(`/${this.gstate(alpha * read[0].alpha, alpha * read[0].alpha)} gs`);
+    } else {
+      // the stops' own opacities: a luminosity soft mask with the same shading in gray, over the shape's box in the
+      // gradient's space (the space in effect when the graphics state is set); the element's opacity is part of the
+      // mask (some viewers, pdf.js among them, ignore /ca next to /SMask)
+      const corners = segments.filter((s) => s[0] !== "Z").flatMap((s) => {
+        const pts = [];
+        for (let i = 1; i + 1 < s.length; i += 2) pts.push([inverse[0] * s[i] + inverse[2] * s[i + 1] + inverse[4], inverse[1] * s[i] + inverse[3] * s[i + 1] + inverse[5]]);
+        return pts;
+      });
+      const xs = corners.map((p) => p[0]), ys = corners.map((p) => p[1]);
+      const pad = 1e-3 * Math.max(1, Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+      const bbox = [Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) + pad, Math.max(...ys) + pad];
+      const shading = axial("DeviceGray", stopsFunction(read.map((s) => ({ offset: s.offset, value: [alpha * s.alpha] }))));
+      const key = `${bbox.map(fmt).join(" ")}|${shading}`;
+      if (!this.masks.has(key)) this.masks.set(key, { name: `GM${this.masks.size + 1}`, bbox, shading });
+      ops.push(`/${this.masks.get(key).name} gs`);
+    }
+    ops.push(`/${this.shading(axial("DeviceRGB", stopsFunction(read.map((s) => ({ offset: s.offset, value: s.rgb })))))} sh`);
+    return ops;
   }
 
   strokeSetup(style, stroke, out) {
@@ -516,19 +661,24 @@ class Writer {
       case "image": this.image(node, style, viewport); break;
       default: {
         const segments = shapeSegments(node, style, viewport);
-        if (segments && segments.length && style.visibility !== "hidden" && style.visibility !== "collapse") this.shape(node, segments, style);
+        if (segments && segments.length && style.visibility !== "hidden" && style.visibility !== "collapse") this.shape(node, segments, style, viewport);
       }
     }
     if (save) out.push("Q");
   }
 
-  shape(node, segments, style) {
+  shape(node, segments, style, viewport) {
     const out = this.out;
-    const fill = node.name === "line" ? null : this.paint(style.fill, style, "fill-opacity");
+    const gradient = node.name === "line" ? null : this.linearGradient(style.fill, style, segments, viewport);
+    const fill = node.name === "line" || gradient ? null : this.paint(style.fill, style, "fill-opacity");
     const stroke = this.paint(style.stroke, style, "stroke-opacity");
     const ops = [];
     const stroked = stroke && stroke[3] > 0 && this.strokeSetup(style, stroke, ops);
     const filled = fill && fill[3] > 0;
+    if (gradient && gradient.length) {
+      // the gradient fills the shape (its path as the clip); a stroke is drawn over it below
+      out.push("q", segmentsToOps(segments), style["fill-rule"] === "evenodd" ? "W* n" : "W n", ...gradient, "Q");
+    }
     if (!stroked && !filled) return;
     out.push("q");
     if (filled) out.push(`${fmt(fill[0])} ${fmt(fill[1])} ${fmt(fill[2])} rg`);
@@ -797,6 +947,11 @@ export async function svgToPdf(svgText, { decodeImage = typeof document !== "und
   if (writer.usedFonts.has("Sym")) fontRefs.push(`/Sym ${add("<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>")} 0 R`);
 
   const gsRefs = [...writer.gstates.values()].map((g) => `/${g.name} ${add(`<< /Type /ExtGState /ca ${fmt(g.fill)} /CA ${fmt(g.stroke)} >>`)} 0 R`);
+  for (const m of writer.masks.values()) {
+    const form = add({ dict: `/Type /XObject /Subtype /Form /BBox [${m.bbox.map(fmt).join(" ")}] /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /Sh0 ${m.shading} >> >>`, data: latin1("/Sh0 sh") });
+    gsRefs.push(`/${m.name} ${add(`<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G ${form} 0 R >> >>`)} 0 R`);
+  }
+  const shadingRefs = [...writer.shadings].map(([dict, name]) => `/${name} ${add(dict)} 0 R`);
 
   const imageRefs = [];
   for (const image of writer.usedImages) {
@@ -821,6 +976,7 @@ export async function svgToPdf(svgText, { decodeImage = typeof document !== "und
     fontRefs.length ? `/Font << ${fontRefs.join(" ")} >>` : "",
     gsRefs.length ? `/ExtGState << ${gsRefs.join(" ")} >>` : "",
     imageRefs.length ? `/XObject << ${imageRefs.join(" ")} >>` : "",
+    shadingRefs.length ? `/Shading << ${shadingRefs.join(" ")} >>` : "",
   ].filter(Boolean).join(" ");
   objects[0] = "<< /Type /Catalog /Pages 2 0 R >>";
   objects[1] = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";

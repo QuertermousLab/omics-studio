@@ -2,7 +2,7 @@
 // (locuscompare.py, /api/locuscompare) matches the variants, picks the lead SNP and computes LD; this module draws
 // LocusCompare's figure — the two studies' -log10 p against each other, and a LocusZoom panel for each, with genes —
 // as SVG in the Genome Canvas palette, colored by LD as the GWAS tracks are.
-import { LD_COLORS } from "./manhattan-style.mjs?v=20261007.2";
+import { LD_COLORS } from "./manhattan-style.mjs?v=20261216.1";
 
 const STROKES = { reference: "#642477", missing: "#7f7f7f", low: "#28577e", lowMedium: "#287b91", medium: "#39743a", mediumHigh: "#a96e1e", high: "#922c29" };
 

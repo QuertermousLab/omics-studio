@@ -182,6 +182,14 @@ function ensureDialog() {
     else if (pick) choose(pick.dataset.ocwsPick);
   });
   dialog.addEventListener("input", (event) => { if (event.target.matches("[data-ocws-q]")) renderList(); });
+  // Enter in the search box only filters: without this it submits the form, which closes the dialog
+  dialog.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing && event.target.matches("[data-ocws-q]")) event.preventDefault();
+  });
+  // a required chooser closes only once a workspace is chosen (choose / create close it themselves)
+  dialog.querySelector("form").addEventListener("submit", (event) => {
+    if (state.options.required && !state.selected) event.preventDefault();
+  });
   return dialog;
 }
 

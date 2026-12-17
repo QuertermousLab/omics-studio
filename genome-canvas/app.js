@@ -2,13 +2,13 @@ import { assayTypeForTrack, automaticTrackColor } from "./track-colors.mjs?v=202
 import { installGradientSignalRenderer } from "./signal-style.mjs?v=20261007.2";
 import { installRefSeqAllStyle } from "./annotation-style.mjs?v=20260821.3";
 import { configureHicHeatmap, installHicHeatmapRenderer } from "./hic-heatmap.mjs?v=20261008.1";
-import { installManhattanRenderer } from "./manhattan-style.mjs?v=20261007.2";
-import { locusCompareSVG, locusCompareTSV, snpTooltip } from "./locuscompare.mjs?v=20261103.1";
+import { installManhattanRenderer } from "./manhattan-style.mjs?v=20261216.1";
+import { locusCompareSVG, locusCompareTSV, snpTooltip } from "./locuscompare.mjs?v=20261216.1";
 import { DARK_CANVAS, LIGHT_CANVAS, canvasTheme, installDarkCanvasAdapter, setCanvasTheme } from "./canvas-theme.mjs?v=20261007.2";
 import { normalizeReferenceResources } from "./reference-resources.mjs?v=20261005.1";
-import { announceWorkspace, chooseWorkspace, watchWorkspace } from "./workspace-chooser.mjs?v=20261113.1";
+import { announceWorkspace, chooseWorkspace, watchWorkspace } from "./workspace-chooser.mjs?v=20261217.1";
 import { installAlphaGenome } from "./alphagenome.mjs?v=20261120.5";
-import { figureBlob, saveBlob } from "./figure-export.mjs?v=20261120.1";
+import { figureBlob, saveBlob } from "./figure-export.mjs?v=20261217.1";
 import {
   DEFAULT_HIGHLIGHT_COLOR,
   HIGHLIGHT_FILL_ALPHA,
@@ -31,6 +31,34 @@ import {
 
 // Must run before IGV.js paints its first canvas.
 installDarkCanvasAdapter();
+
+// IGV.js writes a track's name into its label with innerHTML (TrackViewport.setTrackLabel, on every viewport it
+// builds and after a rename), but names come from file names, links, shared views and public hubs. Labels take the
+// name as text instead; IGV reads the label back with textContent (its tooltip and the SVG export), so a name
+// shows literally everywhere. Must run before IGV.js builds its first track.
+function installPlainTextTrackLabels() {
+  const owner = [Element.prototype, HTMLElement.prototype]
+    .find((prototype) => Object.getOwnPropertyDescriptor(prototype, "innerHTML")?.set);
+  if (!owner) return;
+  const descriptor = Object.getOwnPropertyDescriptor(owner, "innerHTML");
+  Object.defineProperty(owner, "innerHTML", {
+    ...descriptor,
+    set(value) {
+      if (this.classList?.contains("igv-track-label")) this.textContent = value;
+      else descriptor.set.call(this, value);
+    },
+  });
+}
+installPlainTextTrackLabels();
+
+// IGV's "Set track name" stores the typed name sanitized as HTML ("A & B" becomes "A &amp; B"), made for its HTML
+// label. Labels show names as text, so the track keeps the name as typed (read while IGV's dialog still holds it).
+function keepTypedTrackName(track) {
+  const dialog = state.browser?.inputDialog;
+  const typed = typeof dialog?._input?.value === "string" ? dialog._input.value.trim() : "";
+  if (!track || !typed || typeof track.name !== "string") return;
+  if (track.name === String(dialog.value ?? "").trim() && track.name !== typed) track.name = typed;
+}
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -957,6 +985,8 @@ function updateLocus(referenceFrames) {
   } else {
     ui.viewSpan.textContent = loci.length > 1 ? `${loci.length} loci` : "—";
   }
+  // a search rebuilds every track viewport (IGV's updateLoci) before it reports the new locus
+  installTrackInteractions();
   scheduleHighlightRender();
   notifyDesktopHost();
 }
@@ -1314,6 +1344,7 @@ async function initializeBrowser(configRequest) {
   state.browser.on("trackremoved", syncTracks);
   state.browser.on("trackorderchanged", syncTracks);
   state.browser.on("trackdragend", syncTracks);
+  state.browser.on("tracknamechange", keepTypedTrackName);
   installLocusCompareMenus();
   applyLoadedTrackStyles();
   installHighlightUI();
@@ -1389,14 +1420,18 @@ async function openFileBrowser() {
   const location = remembered || fallback;
   ui.rootSelect.value = location.root;
   const loaded = await loadDirectory(location.root, location.path);
-  if (!loaded && remembered) {
+  if (loaded === false && remembered) {
     clearFileLocationHistory();
     ui.rootSelect.value = fallback.root;
     await loadDirectory(fallback.root, fallback.path);
   }
 }
 
+// true when listed, false on an error, null when a newer listing was asked for meanwhile (only the latest renders)
+let directoryRequest = 0;
+
 async function loadDirectory(root, path) {
+  const request = ++directoryRequest;
   state.currentRoot = root;
   state.currentPath = path;
   state.currentFileEntries = [];
@@ -1404,6 +1439,7 @@ async function loadDirectory(root, path) {
   ui.fileBrowser.innerHTML = `<div class="browser-message"><div><b>G</b><span>Reading ${state.config.localMode ? "local" : "server"} directory...</span></div></div>`;
   try {
     const payload = await fetchJSON(`${appURL("api/files")}?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`);
+    if (request !== directoryRequest) return null;
     state.currentPath = payload.path;
     ui.rootSelect.value = root;
     rememberFileLocation(root, payload.path);
@@ -1411,6 +1447,7 @@ async function loadDirectory(root, path) {
     renderFileRows(payload.entries);
     return true;
   } catch (error) {
+    if (request !== directoryRequest) return null;
     state.currentFileEntries = [];
     updateSelectionSummary();
     ui.fileBrowser.innerHTML = `<div class="browser-message"><div><b>!</b><span>${escapeHTML(error.message)}</span></div></div>`;
@@ -1734,17 +1771,8 @@ function serverFilesInView() {
   const keys = new Set();
   const tracks = trackViews().flatMap((view) => [view.track, ...(view.track?.type === "merged" ? view.track.tracks || [] : [])]);
   for (const track of tracks) {
-    const url = track?.config?.url || track?.url;
-    if (typeof url !== "string") continue;
-    let path;
-    try { path = new URL(url, location.href).pathname; } catch { continue; }
-    const at = path.indexOf("/data/");
-    if (at < 0) continue;
-    const parts = path.slice(at + 6).split("/").filter(Boolean).map((part) => {
-      try { return decodeURIComponent(part); } catch { return part; }
-    });
-    if (/^(home|manual)-[0-9a-f]{18}$|^local$/.test(parts[0] || "")) parts.shift();
-    if (parts.length > 1) keys.add(`${parts[0]}:${parts.slice(1).join("/")}`);
+    const file = serverFileOfTrack(track);
+    if (file) keys.add(sharedKey(file));
   }
   return keys;
 }
@@ -2009,6 +2037,8 @@ function tracksetFromSharedSelection() {
 function openTracksetEditor(set = null, members = null, mode = null) {
   state.editingTrackset = {
     id: set?.id || null,
+    // an existing trackset keeps its own genome (saving it while another genome is in view must not move it)
+    genome: set ? String(set.genome || "") : null,
     members: (members || set?.members || []).map((member, index) => ({
       root: member.root, path: member.path, name: member.name || member.path.split("/").pop(), color: member.color || "",
       format: member.format || "", fallback: LAYER_COLORS[index % LAYER_COLORS.length],
@@ -2158,7 +2188,7 @@ async function saveTrackset(event) {
     name: $("#trackset-name").value.trim(),
     description: $("#trackset-description").value.trim(),
     mode: tracksetMode(),
-    genome: state.currentGenome,
+    genome: editing.id ? editing.genome : state.currentGenome,
     members: editing.members.map((member) => ({ root: member.root, path: member.path, name: member.name.trim(),
       ...(overlay ? { color: member.color || toHexColor(member.fallback) } : member.color ? { color: member.color } : {}) })),
   };
@@ -2220,11 +2250,18 @@ function tracksetFromView() {
 function serverFileOfTrack(track) {
   const url = track?.config?.url || track?.url;
   if (typeof url !== "string") return null;
-  let path;
-  try { path = new URL(url, location.href).pathname; } catch { return null; }
-  const at = path.indexOf("/data/");
-  if (at < 0) return null;
-  const parts = path.slice(at + 6).split("/").filter(Boolean).map((part) => { try { return decodeURIComponent(part); } catch { return part; } });
+  // only this server's /data/ (the same test as localDataURL), not any address with /data/ in it
+  const dataPrefix = `${appBaseURL.pathname.replace(/\/$/, "")}/data/`;
+  let dataPath;
+  if (url.startsWith("/data/")) {
+    dataPath = url.slice("/data/".length).split(/[?#]/)[0];
+  } else {
+    let parsed;
+    try { parsed = new URL(url, appBaseURL); } catch { return null; }
+    if (parsed.origin !== appBaseURL.origin || !parsed.pathname.startsWith(dataPrefix)) return null;
+    dataPath = parsed.pathname.slice(dataPrefix.length);
+  }
+  const parts = dataPath.split("/").filter(Boolean).map((part) => { try { return decodeURIComponent(part); } catch { return part; } });
   if (/^(home|manual)-[0-9a-f]{18}$|^local$/.test(parts[0] || "")) parts.shift();
   return parts.length > 1 ? { root: parts[0], path: parts.slice(1).join("/") } : null;
 }
@@ -3417,6 +3454,13 @@ async function openLocusCompare(track = null, lead = null) {
   select.value = String(Math.max(0, at));
   $("#lc-region").value = locusCompareRegion(lead);
   $("#lc-lead").value = lead?.id || "";
+  // the gene list is the last plot's region's; a gene picked there is not carried to another region
+  const plotted = state.locusCompareData?.region;
+  let opened = null;
+  try { opened = parseLocusCompareRegion($("#lc-region").value); } catch { /* reported when plotting */ }
+  if (!plotted || !opened || plotted.chrom !== opened.chrom || plotted.start !== opened.start || plotted.end !== opened.end) {
+    $("#lc-gene").value = "";
+  }
   try {
     state.locusCompare = state.locusCompare || await fetchJSON(appURL("api/locuscompare/sources"));
   } catch (error) {
@@ -3430,7 +3474,7 @@ async function openLocusCompare(track = null, lead = null) {
   fillLocusCompareTissues();
   const ld = $("#lc-ld");
   const ldWas = ld.value;
-  ld.innerHTML = info.ld.populations.map((pop) => `<option value="${pop}">1000 Genomes ${pop}</option>`).join("")
+  ld.innerHTML = info.ld.populations.map((pop) => `<option value="${escapeHTML(pop)}">1000 Genomes ${escapeHTML(pop)}</option>`).join("")
     + '<option value="study">The study\'s own LD (when the file has it)</option>';
   ld.value = ldWas || (info.ld.populations.includes("EUR") ? "EUR" : "study");
   $("#lc-subset-field").hidden = true;
@@ -3481,6 +3525,7 @@ async function runLocusCompare(changes = {}) {
   for (const [name, value] of Object.entries(parameters)) if (value !== "" && value != null) url.searchParams.set(name, value);
   state.locusCompareBusy = true;
   $("#lc-go").disabled = true;
+  lockLocusCompareControls(true);
   $("#lc-figure").classList.add("busy");
   showLocusCompareError("");
   const remote = !(state.locusCompare?.sources.find((s) => s.id === parameters.source)?.tissues.find((t) => t.key === parameters.tissue)?.local ?? true);
@@ -3492,11 +3537,20 @@ async function runLocusCompare(changes = {}) {
   } catch (error) {
     showLocusCompareError(error.message);
     $("#lc-status").textContent = "";
+    // a lead the server cannot find here is not tried again with the next region
+    if (/is not among the variants/i.test(error.message)) $("#lc-lead").value = "";
   } finally {
     state.locusCompareBusy = false;
     $("#lc-go").disabled = false;
+    lockLocusCompareControls(false);
     $("#lc-figure").classList.remove("busy");
   }
+}
+
+// The controls that start a plot are locked while one is computed (one at a time), so they show what it uses
+function lockLocusCompareControls(busy) {
+  for (const id of ["lc-gwas", "lc-source", "lc-tissue", "lc-gene", "lc-ld", "lc-subset"]) $(`#${id}`).disabled = busy;
+  for (const id of ["lc-region", "lc-lead"]) $(`#${id}`).readOnly = busy;
 }
 
 function renderLocusCompare(data) {
@@ -3635,7 +3689,9 @@ function installLocusCompareMenus() {
     const rsid = String(field(["rsid", "snp", "id", "name"]) || "");
     const position = Number(String(field(["position", "pos", "bp", "location"]) || "").replace(/[^0-9]/g, "")) || null;
     state.locusCompareClick = { track, id: /^rs\d+$/i.test(rsid) ? rsid : "", position };
-    popupData.push({ name: "LocusCompare", value: '<a href="#" data-locuscompare-snp>Compare with GTEx eQTLs ›</a>' });
+    // IGV puts a {name, value} row's value into a title attribute too, which the link's quotes would break;
+    // an {html} row is inserted as it is (the same markup as IGV's own rows)
+    popupData.push({ html: '<div><span>LocusCompare</span>&nbsp&nbsp&nbsp<a href="#" data-locuscompare-snp>Compare with GTEx eQTLs ›</a></div>' });
     return undefined;
   });
   document.addEventListener("click", (event) => {
@@ -3697,6 +3753,20 @@ function escapeHTML(value) {
   return String(value).replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character]);
 }
 
+// Keys typed into a field, including IGV's own dialogs (in a shadow root, where document.activeElement is the host)
+function isTypingTarget(event) {
+  const editable = (element) => Boolean(element
+    && (/^(input|select|textarea)$/i.test(element.tagName) || element.isContentEditable));
+  let active = document.activeElement;
+  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+  return editable(active) || editable(event.composedPath?.()[0]);
+}
+
+// Enter in a filter box would submit its dialog's form (closing the dialog or running its default button)
+function keepEnterInField(input) {
+  input.addEventListener("keydown", (event) => { if (event.key === "Enter") event.preventDefault(); });
+}
+
 function bindEvents() {
   installPersistentScrollbars();
   $$("dialog").forEach((dialog) => {
@@ -3710,6 +3780,7 @@ function bindEvents() {
   $("#server-files-button").addEventListener("click", openFileBrowser);
   $("#shared-tracks-button").addEventListener("click", openSharedTracks);
   ui.sharedSearch.addEventListener("input", renderSharedTracks);
+  keepEnterInField(ui.sharedSearch);
   ui.sharedGenomeOnly.addEventListener("change", renderSharedTracks);
   ui.sharedNewOnly.addEventListener("change", renderSharedTracks);
   $("#shared-refresh-button").addEventListener("click", () => loadSharedTracks(true));
@@ -3753,7 +3824,10 @@ function bindEvents() {
   $("#lc-go").addEventListener("click", () => runLocusCompare());
   $("#lc-source").addEventListener("change", () => { fillLocusCompareTissues(); $("#lc-gene").value = ""; });
   $("#lc-tissue").addEventListener("change", () => { $("#lc-gene").value = ""; void runLocusCompare(); });
-  for (const id of ["lc-gene", "lc-ld", "lc-subset", "lc-gwas"]) $(`#${id}`).addEventListener("change", () => void runLocusCompare());
+  for (const id of ["lc-gene", "lc-ld", "lc-subset"]) $(`#${id}`).addEventListener("change", () => void runLocusCompare());
+  // a lead SNP belongs to its region and track
+  $("#lc-gwas").addEventListener("change", () => { $("#lc-lead").value = ""; void runLocusCompare(); });
+  $("#lc-region").addEventListener("input", () => { $("#lc-lead").value = ""; });
   for (const id of ["lc-region", "lc-lead"]) $(`#${id}`).addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); void runLocusCompare(); } });
   $("#lc-figure").addEventListener("mousemove", (event) => {
     const snp = locusCompareHit(event);
@@ -3768,7 +3842,7 @@ function bindEvents() {
   $("#lc-figure").addEventListener("mouseleave", () => { $("#lc-tip").hidden = true; });
   $("#lc-figure").addEventListener("click", (event) => {
     const snp = locusCompareHit(event);
-    if (!snp || snp.id === state.locusCompareData?.lead) return;
+    if (state.locusCompareBusy || !snp || snp.id === state.locusCompareData?.lead) return;
     $("#lc-tip").hidden = true;
     $("#lc-lead").value = snp.id;
     void runLocusCompare({ gene: state.locusCompareData.eqtl.gene });
@@ -3820,6 +3894,8 @@ function bindEvents() {
   $$("[data-public-tab]").forEach((button) => button.addEventListener("click", () => switchPublicDataTab(button.dataset.publicTab)));
   ui.hubCatalogSearch.addEventListener("input", renderHubCatalog);
   ui.hubTrackSearch.addEventListener("input", searchActiveHubTracks);
+  keepEnterInField(ui.hubCatalogSearch);
+  keepEnterInField(ui.hubTrackSearch);
   $("#inspect-custom-hub").addEventListener("click", inspectCustomHub);
   $("#custom-hub-url").addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
@@ -3959,7 +4035,7 @@ function bindEvents() {
       ui.locus.select();
       return;
     }
-    if ($("dialog[open]") || /input|select|textarea/i.test(document.activeElement?.tagName)) return;
+    if ($("dialog[open]") || isTypingTarget(event)) return;
     if (event.key === "/") {
       event.preventDefault();
       ui.locus.focus();

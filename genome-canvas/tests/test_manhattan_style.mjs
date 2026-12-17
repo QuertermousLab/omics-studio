@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   GENOME_WIDE_THRESHOLD,
   LD_COLORS,
+  MAX_NEG_LOG10_P,
   SIGNIFICANCE_P_VALUE,
   installManhattanRenderer,
   manhattanPointStyle,
@@ -15,6 +16,20 @@ import {
 test("converts GWAS p values to -log10 values", () => {
   assert.equal(manhattanValue({ valueProperty: "value" }, { value: 1e-8 }), 8);
   assert.ok(Number.isNaN(manhattanValue({ valueProperty: "value" }, { value: 0 })));
+});
+
+test("draws P values that underflow to 0 from the file's -log10 P column, else at the cap", () => {
+  const track = { valueProperty: "value" };
+  const row = (columns, line) => ({ value: 0, columns, line });
+  assert.equal(manhattanValue(track, row(["rsid", "pvalue", "neg_log_pvalue"], "rs1\t1e-330\t330")), 330);
+  assert.equal(manhattanValue(track, row(["rsid", "pvalue"], "rs1\t1e-330")), MAX_NEG_LOG10_P);
+  assert.equal(manhattanValue(track, row(["rsid", "p"], "rs1\t0")), MAX_NEG_LOG10_P);
+  // an empty or missing P field is not a P value of 0
+  assert.ok(Number.isNaN(manhattanValue(track, row(["rsid", "pvalue", "neg_log_pvalue"], "rs1\t\t"))));
+  assert.ok(Number.isNaN(manhattanValue(track, row(["rsid", "pvalue"], "rs1\tNA"))));
+  // a column whose sign is ambiguous is not read
+  assert.equal(manhattanValue(track, row(["rsid", "pvalue", "log10p"], "rs1\t0\t-330")), MAX_NEG_LOG10_P);
+  assert.ok(Number.isNaN(manhattanValue(track, { value: -1 })));
 });
 
 test("uses the corrected 5e-8 genome-wide significance threshold", () => {
@@ -89,6 +104,30 @@ test("retains strongest-point labeling for tracks without record types", () => {
   assert.equal(result.points, 2);
   assert.ok(result.labels.includes("rsStrong"));
   assert.ok(!result.labels.includes("rsWeak"));
+});
+
+test("labels the lead and the threshold inside the viewport of IGV's three-viewport tile", () => {
+  const texts = [];
+  const context = new Proxy({
+    fillText(text, x) { texts.push({ text, x }); },
+  }, { get(target, key) { return key in target ? target[key] : () => {}; } });
+  // tile of 900 px drawn 300 px left of a 300 px viewport: the view is x 300-600
+  const features = [["rsLeftBuffer", 1e-30, 50], ["rsInView", 1e-12, 400], ["rsRightBuffer", 1e-40, 800]]
+    .map(([name, value, start]) => ({ chr: "chr1", start, value, columns: ["rsid"], line: name }));
+  const track = { type: "gwas", config: {}, dataRange: { min: 0, max: 45 }, draw() {} };
+  installManhattanRenderer(track);
+  track.draw({ context, features, pixelWidth: 900, viewportWidth: 300, pixelXOffset: -300, pixelShift: -300,
+    pixelHeight: 220, bpStart: 0, bpPerPixel: 1 });
+  const labels = texts.map((item) => item.text);
+  assert.ok(labels.includes("rsInView"));
+  assert.ok(!labels.includes("rsLeftBuffer") && !labels.includes("rsRightBuffer"));
+  const threshold = texts.find((item) => item.text.startsWith("P = "));
+  assert.equal(threshold.x, 300 + 300 - 128);
+  // after IGV pans the tile 100 px (shift() updates pixelShift) and redraws it, the view is x 400-700
+  texts.length = 0;
+  track.draw({ context, features, pixelWidth: 900, viewportWidth: 300, pixelXOffset: -300, pixelShift: -400,
+    pixelHeight: 220, bpStart: 0, bpPerPixel: 1 });
+  assert.equal(texts.find((item) => item.text.startsWith("P = ")).x, 400 + 300 - 128);
 });
 
 function ldFeature(position, r2 = ".", reference = "0", population = "1000 Genomes Phase 3 EUR") {
