@@ -33,6 +33,7 @@ import math
 import re
 import sys
 import zipfile
+import zlib
 from array import array
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict
@@ -214,6 +215,15 @@ MAX_ISSUE_EXAMPLES = 5
 
 def decompress(data, maximum_bytes):
     """Bytes of an upload or file: gzip/bgzip, bzip2, xz or the first file of a zip are opened."""
+    try:
+        return _decompress(data, maximum_bytes)
+    except (EOFError, OSError, zlib.error, lzma.LZMAError, zipfile.BadZipFile, NotImplementedError,
+            RuntimeError) as exc:  # truncated or damaged archives, encrypted or unsupported zip members
+        raise InputError("The regions file could not be decompressed: it is damaged or incomplete ({})".format(
+            str(exc) or type(exc).__name__))
+
+
+def _decompress(data, maximum_bytes):
     if data[:2] == b"\x1f\x8b":
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as handle:
             data = handle.read(maximum_bytes + 1)
@@ -415,6 +425,10 @@ def read_regions(data, sizes, coordinates="auto", maximum_bytes=200 * 1048576, m
                     ", ".join(names[:12])))
             kind = "table with a region column"
             one_based = True
+        elif layout["start"] is not None and layout["end"] is None:
+            raise InputError("The header row names chromosome and start columns but no end column (found: {}); "
+                             "name it end, chromEnd or stop, or name a single-base column pos".format(
+                                 ", ".join(names[:12])))
         else:
             kind = "table with a header row"
             one_based = ("seqnames" in names or "width" in names or "abs_summit" in names or "pileup" in names
@@ -438,7 +452,8 @@ def read_regions(data, sizes, coordinates="auto", maximum_bytes=200 * 1048576, m
             layout.update(chrom=start_column, start=start_column + 1, end=start_column + 2)
             if width > start_column + 3 and not _mostly(is_number(c[start_column + 3]) for c in columns):
                 layout["name"] = start_column + 3
-            if start_column == 0 and width >= 10 and _mostly(is_int(c[9]) for c in columns) and \
+            # narrowPeak has exactly 10 columns (BED12 and gappedPeak also hold an integer in column 10: blockCount)
+            if start_column == 0 and width == 10 and _mostly(is_int(c[9]) for c in columns) and \
                     _mostly(is_number(c[6]) for c in columns):
                 kind = "narrowPeak"
                 layout["summitOffset"] = 9
@@ -1068,9 +1083,15 @@ def enrichment_background(model, ontology, fg_segments, bg_segments, fg_genes, b
     g_fg = gene_hits(ontology, fg_genes)
     g_bg = gene_hits(ontology, bg_genes)
     n, total = len(fg_segments), len(bg_segments)
+    if n > total:
+        raise RuntimeError("Internal error: {} test regions but {} background regions (the background set must hold "
+                           "the test set)".format(n, total))
     rows = []
     for t in range(len(ontology)):
         k, K = k_fg[t], k_bg[t]
+        if k > K:  # the hypergeometric tail would be 0: never report that as a result
+            raise RuntimeError("Internal error: term {} has {} test-set region hits but {} background region hits (the "
+                               "background set must hold the test set)".format(ontology.term_ids[t], k, K))
         expected = n * K / total if total else 0.0
         rows.append([
             ontology.term_ids[t], ontology.term_names[t], K, finite(expected), k,

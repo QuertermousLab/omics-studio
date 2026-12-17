@@ -300,8 +300,10 @@ class GreatService:
 
     # ---------- limits
 
-    def admit(self, client):
-        """Wait for a free slot within the limits (live settings); raise LimitError when the wait is too long."""
+    def admit(self, client, job=None):
+        """Wait for a free slot within the limits (live settings); raise LimitError when the wait is too long.
+        With job (its facts for the admin panel), the job is given an id and registered as running while the slot is
+        held, so no other request can take the same slot; the id is returned."""
         ticket = secrets.token_hex(6)
         with self.lock:
             start = time.time()
@@ -327,7 +329,11 @@ class GreatService:
                     full = len(self.running) >= s["maxConcurrentJobs"]
                     if wait <= 0 and not full:
                         starts.append(now)
-                        return
+                        if job is None:
+                            return None
+                        job_id = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(4)
+                        self.running[job_id] = dict(job, started=time.time())
+                        return job_id
                     if now + max(wait, 0) > start + s["maxWaitSeconds"] or (full and now > start + s["maxWaitSeconds"]):
                         retry = int(math.ceil(max(wait, 10)))
                         if wait <= 0:
@@ -439,6 +445,30 @@ class GreatService:
         reason = "automatic: " + ", ".join(x for x, ids in (("retention", expired), ("storage limit", over)) if ids)
         return self.delete_jobs(expired + over, reason=reason)
 
+    def mark_interrupted(self):
+        """Mark the jobs a previous server process left "running" as "interrupted" (the server calls this once at
+        start, before it takes requests: no analysis of this process is running yet). Nothing is deleted; the
+        retention removes them as any other job."""
+        marked = 0
+        if not self.jobs_dir.is_dir():
+            return marked
+        for folder in self.jobs_dir.iterdir():
+            path = folder / "job.json"
+            if not JOB_ID.fullmatch(folder.name) or folder.name in self.running:
+                continue
+            try:
+                job = json.loads(path.read_text())
+                if job.get("status") != "running":
+                    continue
+                job["status"] = "interrupted"
+                part = folder / "job.json.part"
+                part.write_text(json.dumps(job))
+                part.replace(path)
+                marked += 1
+            except (OSError, ValueError) as exc:
+                print("GREAT: could not mark job {} as interrupted: {}".format(folder.name, exc), file=sys.stderr)
+        return marked
+
     def start_maintenance(self):
         """The automatic cleanup, in a background thread (the server calls this once)."""
         if self.maintenance:
@@ -474,20 +504,13 @@ class GreatService:
         if bg_bytes is not None:
             bg, bg_report = great.read_regions(bg_bytes, sizes, params["coordinates"], maximum,
                                                int(s["maxBackgroundRegions"]))
-            known = {r[:3] for r in bg}
-            missing = [r for r in fg if r[:3] not in known]
-            if missing:
-                warnings.append("{:,} test regions were not in the background set and were added to it (GREAT "
-                                "requires the test set to be a subset of the background).".format(len(missing)))
-                bg = bg + [r for r in {r[:3]: r for r in missing}.values()]
+            bg, background_warnings = background_holding(fg, bg, params)
+            warnings.extend(background_warnings)
         if len(fg) > 5000 and bg is None:
             warnings.append("Large input ({:,} regions): the hypergeometric test over genes may saturate; GREAT "
                             "recommends the binomial test (or the top few thousand regions).".format(len(fg)))
-        self.admit(client)
-        job_id = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(4)
-        with self.lock:
-            self.running[job_id] = {"client": client, "assembly": assembly, "version": version, "started": time.time(),
-                                    "regions": len(fg), "source": source}
+        job_id = self.admit(client, {"client": client, "assembly": assembly, "version": version, "regions": len(fg),
+                                     "source": source})
         folder = self.jobs_dir / job_id
         try:
             folder.mkdir(parents=True)
@@ -555,7 +578,7 @@ class GreatService:
                 job = json.loads((folder / "job.json").read_text())
             except (OSError, ValueError):
                 continue
-            if job.get("owner") == owner:
+            if job.get("owner") == owner and job.get("status") == "done":  # only results that can be opened
                 out.append(public_job(job))
                 if len(out) >= limit:
                     break
@@ -580,6 +603,41 @@ class GreatService:
                 "storedBytes": sum(r["bytes"] for r in records), "workers": self.pool.status(),
                 "dataDir": str(self.data_dir), "jobsDir": str(self.jobs_dir), "lastCleanup": self.last_cleanup,
                 "nextCleanup": self.last_sweep + CLEANUP_INTERVAL_SECONDS if self.maintenance else None}
+
+
+def background_holding(fg, bg, params):
+    """(background, warnings): the background set made to hold the test set as a multiset, as GREAT requires (each
+    test region is in it at least as many times as in the test set), so that no term has more test-set hits than
+    background hits. A background region that is also a test region (same chromosome, start and end) takes the
+    test set's record, so both are placed at the same base (the test set's summit with the summit anchor)."""
+    pending = OrderedDict()  # (chrom, start, end) -> the test set's records not yet matched in the background
+    for r in fg:
+        pending.setdefault(r[:3], deque()).append(r)
+    merged, moved = [], 0
+    for r in bg:
+        records = pending.get(r[:3])
+        if records:
+            test = records.popleft()
+            if great.anchor_of(test, params) != great.anchor_of(r, params):
+                moved += 1
+            merged.append(test)
+        else:
+            merged.append(r)
+    known = {r[:3] for r in bg}
+    missing = [r for key, records in pending.items() if key not in known for r in records]
+    repeats = [r for key, records in pending.items() if key in known for r in records]
+    warnings = []
+    if missing:
+        warnings.append("{:,} test regions were not in the background set and were added to it (GREAT "
+                        "requires the test set to be a subset of the background).".format(len(missing)))
+    if repeats:
+        warnings.append("{:,} test regions repeat a region more times than the background set lists it; the extra "
+                        "copies were added to the background set (GREAT requires the test set to be a subset of the "
+                        "background).".format(len(repeats)))
+    if moved:
+        warnings.append("{:,} test regions are in the background set with another summit (or none); the background "
+                        "set uses the test set's summit for them, so both sets place them at the same base.".format(moved))
+    return merged + missing + repeats, warnings
 
 
 def public_job(job):
@@ -714,6 +772,9 @@ def export_rows(service, job, key, name, limit, min_count=1, max_count=None):
 
 def export_tsv(service, job, keys=None, limit=None, min_count=1, max_count=None):
     """All data as .tsv (one or all ontologies), GREAT's format: header, rows, footer."""
+    if "summary" not in job:
+        raise FileNotFoundError("GREAT job {} has not finished (status: {}): it has no results to export".format(
+            job.get("id"), job.get("status", "unknown")))
     background = job.get("background") == "regions"
     columns = BACKGROUND_COLUMNS if background else WHOLE_GENOME_COLUMNS
     lines = export_header(job, columns)

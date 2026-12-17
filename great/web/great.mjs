@@ -11,9 +11,9 @@ const api = (path) => new URL(`api/${path}`, new URL(".", location.href)).toStri
 const appURL = (path) => new URL(`${CANVAS}${path}`, location.href).toString();
 // Omics Canvas's workspace chooser and manager, served by Genome Canvas (the same window in every module)
 let chooserModule = null;
-const chooser = () => (chooserModule ??= import(appURL("workspace-chooser.mjs?v=20261113.1")));
+const chooser = () => (chooserModule ??= import(appURL("workspace-chooser.mjs?v=20261217.1")));
 let figureModule = null;
-const figureExport = () => (figureModule ??= import(appURL("figure-export.mjs?v=20261120.1")));
+const figureExport = () => (figureModule ??= import(appURL("figure-export.mjs?v=20261217.1")));
 
 const ASSEMBLY_NAMES = {
   hg38: ["Human", "GRCh38 (hg38)"], hg19: ["Human", "GRCh37 (hg19)"],
@@ -48,6 +48,7 @@ const state = {
   shown: {},
   columns: loadColumns(),
   linkedTrack: null,
+  assemblyChosen: false,  // the person picked an assembly (after a genome GREAT does not have was asked for)
 };
 
 function escapeHTML(value) {
@@ -133,6 +134,13 @@ function renderVersions() {
   $("#gr-version").hidden = versions.length < 2;
   for (const radio of $$('input[name="version"]')) radio.addEventListener("change", renderAssemblies);
   $("#gr-assembly").addEventListener("change", renderExtra);
+  $("#gr-assembly").addEventListener("change", () => {
+    state.assemblyChosen = true;
+    if ($("#gr-genome-mismatch")) {
+      $("#gr-genome-mismatch").remove();
+      $("#gr-submit").disabled = false;
+    }
+  });
   renderAssemblies();
 }
 
@@ -140,7 +148,9 @@ function renderAssemblies() {
   const box = $("#gr-assembly");
   const version = $('input[name="version"]:checked')?.value || state.status.version;
   const assemblies = versionOf(version)?.assemblies || state.status.assemblies;
-  const previous = $('input[name="assembly"]:checked')?.value || new URLSearchParams(location.search).get("genome");
+  const requested = new URLSearchParams(location.search).get("genome");
+  const previous = $('input[name="assembly"]:checked')?.value || requested;
+  $("#gr-genome-mismatch")?.remove();
   box.replaceChildren(...assemblies.map((assembly, index) => {
     const [species, build] = ASSEMBLY_NAMES[assembly.name] || [assembly.species, assembly.name];
     const label = document.createElement("label");
@@ -154,6 +164,17 @@ function renderAssemblies() {
   }
   const match = assemblies.find((a) => a.name === previous);
   if (match) $(`input[name="assembly"][value="${match.name}"]`).checked = true;
+  else if (requested && previous === requested && !state.assemblyChosen && assemblies.length) {
+    // a genome GREAT does not have (Genome Canvas also offers mm39, rn7, custom genomes …): never fall back to the
+    // first assembly silently; the form stays unsubmittable until an assembly is picked
+    for (const radio of $$('input[name="assembly"]', box)) radio.checked = false;
+    $("#gr-submit").disabled = true;
+    const note = document.createElement("p");
+    note.className = "gr-warning";
+    note.id = "gr-genome-mismatch";
+    note.textContent = `${state.linkedTrack ? "The Genome Canvas track is on" : "The genome asked for is"} ${requested}, which GREAT ${version} does not have (it has ${assemblies.map((a) => a.name).join(", ")}). GREAT does not convert coordinates: choose an assembly only if the regions are on it.`;
+    box.after(note);
+  }
   const built = assemblies.map((a) => a.built).filter(Boolean).sort().pop();
   // ontology releases: a date when the release names one, else its label (MSigDB 2026.2.Hs, PANTHER 3.6.8 …)
   const releases = new Map();
@@ -281,8 +302,13 @@ async function submitForm(event) {
   const formElement = $("#gr-form");
   const data = new FormData();
   const value = (name) => formElement.elements[name]?.value;
+  const assembly = $('input[name="assembly"]:checked')?.value;
+  if (!assembly) {
+    toast("Choose the species assembly the regions are on", "error");
+    return;
+  }
   data.append("version", $('input[name="version"]:checked')?.value || state.status.version);
-  data.append("assembly", $('input[name="assembly"]:checked')?.value || "hg38");
+  data.append("assembly", assembly);
   for (const name of ["rule", "upstream", "downstream", "span", "twoDistance", "oneDistance", "coordinates", "anchor"]) {
     const field = formElement.elements[name];
     data.append(name, field instanceof RadioNodeList ? field.value : value(name));
@@ -478,6 +504,14 @@ async function showJob(jobId, focus = {}) {
       $("#gr-ontologies").innerHTML = `<div class="gr-card"><p class="gr-error">${escapeHTML(error.message)}</p><p><a href="./">Start a new analysis</a></p></div>`;
       return;
     }
+    if (!state.job.summary) {  // still running, or interrupted by a server restart: there are no results to show
+      const status = state.job.status;
+      state.job = null;
+      $("#gr-ontologies").innerHTML = `<div class="gr-card"><p class="gr-error">${status === "interrupted"
+        ? "This analysis was interrupted (the GREAT server restarted while it ran) and has no results: submit it again."
+        : `This analysis has not finished (status: ${escapeHTML(status || "unknown")}): reload the page in a while, or submit it again.`}</p><p><a href="./">Start a new analysis</a></p></div>`;
+      return;
+    }
     renderJobHead();
     const background = isBackground();
     $("#gr-view-mode").innerHTML = background
@@ -571,7 +605,7 @@ function renderOntologySections() {
           <label>Rows <select data-role="rows">${ROW_CHOICES.map((n) => `<option value="${n}">${n || "All"}</option>`).join("")}</select></label>
           <details class="gr-columns"><summary>Columns</summary><div data-role="columns"></div></details>
           <button class="quiet-button small" type="button" data-role="export"><svg class="icon"><use href="#i-download"/></svg>Shown .tsv</button>
-          <a class="quiet-button small" data-role="all" href="${api(`jobs/${state.job.id}/export.tsv?ontology=${o.key}`)}"><svg class="icon"><use href="#i-download"/></svg>All .tsv</a>
+          <a class="quiet-button small" data-role="all" href="${exportURL(o.key)}"><svg class="icon"><use href="#i-download"/></svg>All .tsv</a>
         </div></div>
       <div class="gr-table-wrap"><table class="gr-table gr-enrichment"></table></div>`;
     container.append(section);
@@ -596,6 +630,7 @@ function renderTable(key) {
   const info = state.job.summary.ontologies.find((o) => o.key === key);
   const limit = state.shown[key] ?? 20;
   const visible = limit ? shown.slice(0, limit) : shown;
+  $('[data-role="all"]', section).href = exportURL(key);  // the annotation count range may have changed
   $('[data-role="count"]', section).textContent = `${formatNumber(shown.length)} terms shown of ${formatNumber(tested)} tested${/\d{4}-\d{2}-\d{2}/.test(info.version || "") ? ` · release ${/\d{4}-\d{2}-\d{2}/.exec(info.version)[0]}` : ""}`;
   const columns = visibleColumns();
   const sort = state.sort[key] || { key: "rank", dir: 1 };
@@ -630,6 +665,21 @@ function renderAllTables() {
 }
 
 // ---------------------------------------------------------------- exports
+
+/** "All data as .tsv" (one ontology or every one) with the table's term annotation count range, so the file's
+ *  ranks, Bonferroni p and FDR q are the table's (the server's default range is GREAT's, 1 to Inf). */
+function exportURL(key = null) {
+  const f = filters();
+  const params = new URLSearchParams();
+  if (key) params.set("ontology", key);
+  // annotation counts are whole numbers (no term has 1e15 genes: the clamp keeps the numbers out of exponent notation)
+  const whole = (value) => String(Math.max(-1e15, Math.min(1e15, value)));
+  const minimum = Math.ceil(f.minCount);
+  if (minimum !== 1) params.set("minCount", whole(minimum));
+  if (Number.isFinite(f.maxCount)) params.set("maxCount", whole(Math.floor(f.maxCount)));
+  const query = params.toString();
+  return api(`jobs/${state.job.id}/export.tsv${query ? `?${query}` : ""}`);
+}
 
 function exportShown(kind, keys = null) {
   const columns = visibleColumns();
@@ -932,7 +982,7 @@ async function start() {
   document.addEventListener("click", () => { for (const menu of $$(".gr-menu-list")) menu.hidden = true; });
   for (const item of $$("[data-export]")) item.addEventListener("click", () => {
     const kind = item.dataset.export;
-    if (kind === "all") location.href = api(`jobs/${state.job.id}/export.tsv`);
+    if (kind === "all") location.href = exportURL();
     else if (kind === "regions-bed") {
       fetch(api(`jobs/${state.job.id}/regions.bed`)).then((r) => r.blob()).then((blob) => download(blob, `great-${state.job.id}-regions.bed`));
     } else exportShown(kind === "shown-html" ? "html" : "tsv");

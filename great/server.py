@@ -23,6 +23,7 @@ Standard library only (Python 3.8+).
 
 import argparse
 import gzip
+import http.client
 import ipaddress
 import json
 import os
@@ -30,12 +31,13 @@ import re
 import socket
 import sys
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 import great as great_tools
 import great_service
@@ -52,6 +54,7 @@ STATIC = {
 COMPAT = re.compile(r"/great/public(?:-([0-9.]+))?(-extra)?/cgi-bin/([A-Za-z]+)\.php")
 WORKSPACE_ID = re.compile(r"(?:home|manual)-[a-f0-9]{18}|local")
 GZIP_MIN_BYTES = 1400
+WORKSPACE_MISS_REFRESH_SECONDS = 2  # an unknown workspace id reads Genome Canvas's list again, at most this often
 RGREAT_HELPER = r"""# Use rGREAT's online functions with the GREAT server of Omics Canvas (great.stanford.edu is offline).
 #   library(rGREAT)
 #   source("@SERVER@/rgreat.R")
@@ -112,10 +115,55 @@ def validate_public_url(url):
     except socket.gaierror:
         raise ValueError("the host could not be resolved")
     for address in addresses:
-        ip = ipaddress.ip_address(address)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
-            raise ValueError("a private or local address")
+        check_public_address(address)
     return parsed.geturl()
+
+
+def check_public_address(address):
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
+        raise ValueError("a private or local address")
+
+
+def public_socket(address, *args, **kwargs):
+    """socket.create_connection that refuses a private or local peer. The name was checked before the fetch
+    (validate_public_url); checking the connected address too means a second DNS answer (DNS rebinding) cannot
+    point the fetch at this server's neighbours."""
+    sock = socket.create_connection(address, *args, **kwargs)
+    try:
+        check_public_address(sock.getpeername()[0])
+    except ValueError:
+        sock.close()
+        raise
+    return sock
+
+
+class PublicHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = public_socket
+
+
+class PublicHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = public_socket
+
+
+def proxied(req):
+    """True when urllib sends the request through a proxy (configured in the environment): the connection is then
+    to the proxy, which resolves the name itself, and only the name check applies."""
+    return req.has_proxy() or bool(getattr(req, "_tunnel_host", None))
+
+
+class PublicHTTPHandler(HTTPHandler):
+    def do_open(self, http_class, req, **kwargs):
+        return super().do_open(http_class if proxied(req) else PublicHTTPConnection, req, **kwargs)
+
+
+class PublicHTTPSHandler(HTTPSHandler):
+    def do_open(self, http_class, req, **kwargs):
+        return super().do_open(http_class if proxied(req) else PublicHTTPSConnection, req, **kwargs)
 
 
 class SafeRedirects(HTTPRedirectHandler):
@@ -124,7 +172,7 @@ class SafeRedirects(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-PUBLIC_OPENER = build_opener(SafeRedirects())
+PUBLIC_OPENER = build_opener(SafeRedirects(), PublicHTTPHandler(), PublicHTTPSHandler())
 
 
 # ---------------------------------------------------------------- Genome Canvas (workspaces, files)
@@ -137,11 +185,12 @@ class Canvas:
         self.path = "/" + path.strip("/") + "/" if path.strip("/") else "/"
         self.lock = Lock()
         self.cache = (0, [])
+        self.miss_refresh = 0  # when an unknown workspace id last made the list be read again
 
-    def workspaces(self):
+    def workspaces(self, max_age=30):
         with self.lock:
             stamp, items = self.cache
-            if time.time() - stamp < 30:
+            if time.time() - stamp < max_age:
                 return items
         try:
             with build_opener().open(self.url + "/api/workspaces", timeout=5) as response:
@@ -155,7 +204,16 @@ class Canvas:
     def workspace(self, workspace_id):
         if not workspace_id or not WORKSPACE_ID.fullmatch(workspace_id):
             return None
-        return next((w for w in self.workspaces() if w.get("id") == workspace_id), None)
+        found = next((w for w in self.workspaces() if w.get("id") == workspace_id), None)
+        if found is None:  # a workspace made since the list was read: read it again, at most every few seconds
+            with self.lock:
+                now = time.time()
+                refresh = now - self.miss_refresh >= WORKSPACE_MISS_REFRESH_SECONDS
+                if refresh:
+                    self.miss_refresh = now
+            if refresh:
+                found = next((w for w in self.workspaces(max_age=0) if w.get("id") == workspace_id), None)
+        return found
 
     def fetch(self, data_path, maximum):
         """A file through Genome Canvas's /data/ URLs."""
@@ -180,6 +238,31 @@ class GreatHandler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         print("{} - {}".format(self.address_string(), fmt % args))
+
+    body_read = False  # whether this request's body was read (read_body)
+
+    def parse_request(self):
+        self.body_read = False
+        return super().parse_request()
+
+    def unread_body(self):
+        """True when the request declared a body that was not read: its bytes must never be taken for another
+        request on this connection (request smuggling), so the connection is closed after the answer."""
+        headers = getattr(self, "headers", None)
+        if headers is None or self.body_read:
+            return False
+        if headers.get("Transfer-Encoding"):
+            return True
+        try:
+            return int(headers.get("Content-Length") or 0) != 0
+        except ValueError:
+            return True
+
+    def send_response(self, code, message=None):
+        # (not in send_response_only, which also sends the interim "100 Continue" before a body is read)
+        super().send_response(code, message)
+        if not self.close_connection and self.unread_body():
+            self.send_header("Connection", "close")  # also sets close_connection
 
     def end_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -285,7 +368,11 @@ class GreatHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise great_service.LimitError(413, "The upload is larger than this server's limit of {} MB per file".format(
                 self.great.settings()["maxUploadMB"]))
-        return self.rfile.read(length) if length > 0 else b""
+        if length < 0:
+            raise great_tools.InputError("Invalid Content-Length")
+        body = self.rfile.read(length) if length > 0 else b""
+        self.body_read = True
+        return body
 
     def read_json_body(self, maximum):
         body = self.read_body()
@@ -439,6 +526,11 @@ class GreatHandler(BaseHTTPRequestHandler):
         except RuntimeError as exc:
             print("GREAT error: {}".format(exc), file=sys.stderr)
             self.send_api_error(500, "GREAT could not finish: {}".format(exc))
+        except Exception:  # a bug: answer instead of dropping the connection, and log it
+            print("GREAT internal error on {} {}:".format(method, self.path), file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            self.close_connection = True  # a response may have been started: do not reuse the connection
+            self.send_api_error(500, "GREAT could not finish this request because of an internal error")
 
     def signed_in(self, path):
         """True to answer; otherwise the sign-in page (pages) or HTTP 401 (API) was sent. Open: rgreat.R, health."""
@@ -538,7 +630,19 @@ class GreatHandler(BaseHTTPRequestHandler):
                 self.send_json(great.term(job["id"], q("ontology"), q("term")))
             elif rest == "export.tsv":
                 keys = [q("ontology")] if q("ontology") else None
-                self.send_text(great_service.export_tsv(great, job, keys, limit=0), "text/tab-separated-values; charset=utf-8",
+
+                def count(name, default):  # the page's term annotation count range (GREAT's default: 1 to Inf)
+                    text = q(name).strip()
+                    if text in ("", "Inf"):
+                        return default
+                    try:
+                        return int(text)
+                    except ValueError:
+                        raise great_tools.InputError("{} must be a whole number".format(name))
+
+                tsv = great_service.export_tsv(great, job, keys, limit=0, min_count=count("minCount", 1),
+                                               max_count=count("maxCount", None))
+                self.send_text(tsv, "text/tab-separated-values; charset=utf-8",
                                filename="great-{}{}.tsv".format(job["id"], "-" + q("ontology") if q("ontology") else ""))
             elif rest == "associations.tsv":
                 table = "gene" if q("table") == "gene" else "region"
@@ -622,9 +726,13 @@ class GreatHandler(BaseHTTPRequestHandler):
                 return
             key = fields.get("ontoName", "")
             counts = re.search(r"@([0-9]+)-([0-9]+|Inf)$", fields.get("ontoList", ""))
-            self.send_text(great_service.export_tsv(great, job, [key] if key else None,
-                                                    min_count=int(counts.group(1)) if counts else 1,
-                                                    max_count=None if not counts or counts.group(2) == "Inf" else int(counts.group(2))))
+            try:
+                text = great_service.export_tsv(great, job, [key] if key else None,
+                                                min_count=int(counts.group(1)) if counts else 1,
+                                                max_count=None if not counts or counts.group(2) == "Inf" else int(counts.group(2)))
+            except FileNotFoundError:  # a job that did not finish
+                text = "GREAT is unable to locate a session with this name; please submit the job again.\n"
+            self.send_text(text)
         elif name == "downloadAssociations":
             try:
                 job = great.job(fields.get("sessionName", ""))
@@ -704,6 +812,10 @@ def main():
         else APP_DIR / os.path.expanduser(value)  # relative to great/
     great = great_service.GreatService(folder(a.data), folder(a.state), admins=config.get("admins", []))
     server = GreatServer((a.host, a.port), great, Canvas(a.canvas, a.canvas_path), load_sign_in())
+    # after the port is bound (not while another server holds it): analyses the previous process was running
+    interrupted = great.mark_interrupted()
+    if interrupted:
+        print("GREAT: {} analyses left running by the previous server marked interrupted".format(interrupted), flush=True)
     great.warm()  # the default assembly, in a worker, in the background
     great.start_maintenance()  # retention and storage limit, every 10 minutes
     print("GREAT is running on http://{}:{}/great/ (data {}, state {})".format(a.host, a.port, a.data, a.state), flush=True)

@@ -1,3 +1,4 @@
+import contextlib
 import gzip
 import http.client
 import http.server
@@ -5,11 +6,13 @@ import io
 import json
 import math
 import re
+import socket
 import tempfile
 import threading
 import unittest
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
 
 import great
 import great_service
@@ -169,6 +172,40 @@ class ReadRegionsTests(unittest.TestCase):
         with self.assertRaises(great.InputError):
             self.read("chrZ\t1\t10\n")
 
+    def test_only_ten_columns_are_narrowpeak(self):
+        # BED12 and gappedPeak hold an integer in column 10 too (blockCount): no summit from it
+        bed12 = "".join("chr1\t{}\t{}\ttx{}\t0\t+\t{}\t{}\t0\t3\t100,100,100\t0,2000,9900\n".format(
+            s, s + 10000, i, s + 50, s + 9000) for i, s in enumerate(range(1000, 100000, 20000)))
+        regions, report = self.read(bed12)
+        self.assertIn("BED12", report["notes"][0])
+        self.assertEqual((report["summits"], regions[0][4]), (0, None))
+        gapped = "chr1\t100\t5000\tg1\t0\t.\t100\t5000\t0\t2\t50,50\t0,4850\t3.5\t4.1\t2.2\n"
+        regions, report = self.read(gapped)
+        self.assertEqual((report["summits"], regions[0][4]), (0, None))
+        regions, report = self.read("chr1\t100\t300\tp1\t50\t.\t5.1\t3.2\t2.1\t40 \t\nchr1\t500\t900\tp2\t50\t.\t5\t3\t2\t7\n")
+        self.assertIn("narrowPeak", report["notes"][0])  # trailing whitespace does not change it
+        self.assertEqual([r[4] for r in regions], [140, 507])
+
+    def test_header_without_an_end_column_says_so(self):
+        for text in ("chrom,start,name\nchr1,100,a\nchr2,200,b\n", "chr\tstart\tscore\nchr1\t100\t5\n"):
+            with self.assertRaises(great.InputError) as raised:
+                self.read(text)
+            self.assertIn("no end column", str(raised.exception))
+
+    def test_damaged_archives_are_input_errors(self):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as handle:
+            handle.writestr("peaks.bed", "chr2\t10\t20\n" * 200)
+        damaged = (gzip.compress(b"chr1\t10\t20\n" * 200)[:-12],  # truncated gzip
+                   b"PK\x03\x04" + b"not a zip file" * 10,  # not a zip archive
+                   archive.getvalue()[:60],  # truncated zip
+                   b"BZh91AY&SY" + b"\x00" * 20,  # broken bzip2
+                   b"\xfd7zXZ\x00" + b"\x00" * 20)  # broken xz
+        for data in damaged:
+            with self.assertRaises(great.InputError, msg=repr(data[:12])) as raised:
+                self.read(data)
+            self.assertIn("could not be decompressed", str(raised.exception))
+
 
 class AnalysisTests(unittest.TestCase):
     def setUp(self):
@@ -218,6 +255,18 @@ class AnalysisTests(unittest.TestCase):
         summary = great.analyze(self.engine, self.job(regions, {"rule": "oneClosest", "oneDistance": "10",
                                                                 "includeCuratedRegDoms": "0"}))
         self.assertEqual(summary["associatedRegions"], 0)  # 10 kb around g4's TSS ends at 30 kb
+
+    def test_background_test_never_reports_p_zero_from_more_hits_than_the_background(self):
+        params = great.normalized_params({})
+        model = self.engine.model("hg38", params)
+        ontology = model.assembly.ontology("GOBiologicalProcess")
+        inside, outside = model.segment("chrA", 5000), model.segment("chrB", 100)  # T:1's genes; GENE4 (T:3)
+        rows = great.enrichment_background(model, ontology, [inside], [inside, outside], set(), set())
+        self.assertAlmostEqual({r[0]: r for r in rows}["T:1"][11], 0.5)
+        with self.assertRaises(RuntimeError):  # a test region missing from the background: T:1 has k = 1, K = 0
+            great.enrichment_background(model, ontology, [inside], [outside], set(), set())
+        with self.assertRaises(RuntimeError):  # more test regions than background regions
+            great.enrichment_background(model, ontology, [inside, inside], [inside], set(), set())
 
 
 class VersionTests(unittest.TestCase):
@@ -289,6 +338,60 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("added", job["warnings"][0])
         rows = self.service.rows(job["id"], "GOBiologicalProcess")
         self.assertEqual(len(rows[0]), 12)  # rGREAT's foreground/background columns
+
+    def test_background_holds_repeated_test_regions(self):
+        # the test set lists one region 3 times, the background once: the background gets the extra copies, so a
+        # term never has more test-set hits than background hits (that gave p = 0)
+        bg = b"chrA\t5000\t5010\nchrA\t70000\t70010\nchrB\t10\t20\n"
+        job = self.service.submit("hg38", b"chrA\t5000\t5010\n" * 3, bg, client="127.0.0.1")
+        self.assertEqual(job["summary"]["backgroundRegions"], 5)
+        self.assertTrue(any("repeat a region" in w for w in job["warnings"]), job["warnings"])
+        rows = {r[0]: r for r in self.service.rows(job["id"], "GOBiologicalProcess")}
+        self.assertEqual((rows["T:1"][4], rows["T:1"][2]), (3, 3))  # k, K
+        self.assertAlmostEqual(rows["T:1"][11], hypergeometric_exact(5, 3, 3, 3))  # 1 / 10
+        self.assertTrue(all(r[4] <= r[2] and r[11] > 0 for r in rows.values()))
+        # without repeats nothing changes: the background keeps its size and the test set's p
+        job = self.service.submit("hg38", b"chrA\t5000\t5010\n", bg, client="127.0.0.1")
+        self.assertEqual((job["summary"]["backgroundRegions"], job["warnings"]), (3, []))
+        self.assertAlmostEqual({r[0]: r for r in self.service.rows(job["id"], "GOBiologicalProcess")}["T:1"][11], 1 / 3)
+
+    def test_background_takes_the_test_sets_summit(self):
+        # narrowPeak test region: midpoint 34,999 (GENE2's domain only), summit 40,000 (GENE2 and GENE3: T:2); the
+        # background lists the same interval as plain BED
+        fg = b"chrA\t25000\t45000\tp1\t0\t.\t5\t3\t2\t15000\n"
+        bg = b"chrA\t25000\t45000\nchrB\t10\t20\n"
+        job = self.service.submit("hg38", fg, bg, {"anchor": "summit"}, client="127.0.0.1")
+        self.assertEqual(job["summary"]["backgroundRegions"], 2)
+        self.assertTrue(any("summit" in w for w in job["warnings"]), job["warnings"])
+        rows = {r[0]: r for r in self.service.rows(job["id"], "GOBiologicalProcess")}
+        self.assertEqual((rows["T:2"][4], rows["T:2"][2]), (1, 1))
+        self.assertAlmostEqual(rows["T:2"][11], 0.5)
+        job = self.service.submit("hg38", fg, bg, client="127.0.0.1")  # midpoints: nothing to align
+        self.assertEqual(job["warnings"], [])
+        self.assertEqual({r[0]: r for r in self.service.rows(job["id"], "GOBiologicalProcess")}["T:2"][4], 0)
+
+    def test_admission_registers_the_job_in_the_same_step(self):
+        self.service.update_settings({"maxConcurrentJobs": 1, "maxWaitSeconds": 0, "minIntervalSeconds": 0})
+        job_id = self.service.admit("10.0.0.6", {"client": "10.0.0.6", "assembly": "hg38"})
+        self.assertIn(job_id, self.service.running)  # the slot is taken before admit returns
+        with self.assertRaises(great_service.LimitError) as raised:
+            self.service.admit("10.0.0.7", {"client": "10.0.0.7", "assembly": "hg38"})
+        self.assertEqual(raised.exception.status, 429)
+        self.service.running.pop(job_id)
+
+    def test_unfinished_jobs_are_not_listed_and_are_marked_interrupted(self):
+        done = self.service.submit("hg38", b"chrA\t5000\t5010\n", client="127.0.0.1", owner="w1")
+        folder = self.service.jobs_dir / "20260101-000000-abcdef12"  # left "running" by a stopped server
+        folder.mkdir()
+        (folder / "job.json").write_text(json.dumps({"id": folder.name, "owner": "w1", "status": "running",
+                                                     "created": 1, "assembly": "hg38", "params": {}}))
+        self.assertEqual([j["id"] for j in self.service.jobs_of("w1")], [done["id"]])
+        self.assertEqual(self.service.mark_interrupted(), 1)
+        self.assertEqual(json.loads((folder / "job.json").read_text())["status"], "interrupted")
+        self.assertEqual(self.service.mark_interrupted(), 0)
+        self.assertEqual(json.loads((self.service.jobs_dir / done["id"] / "job.json").read_text())["status"], "done")
+        with self.assertRaises(FileNotFoundError):  # no results to export
+            great_service.export_tsv(self.service, self.service.job(folder.name))
 
     def test_limits_change_live(self):
         self.service.update_settings({"minIntervalSeconds": 60, "maxWaitSeconds": 0})
@@ -373,12 +476,16 @@ BED_OF_ALICE = b"chrA\t20000\t20002\tfromCanvas\n"
 class FakeCanvas(http.server.BaseHTTPRequestHandler):
     """Genome Canvas's two APIs GREAT uses: the workspace list and workspace-scoped /data/ files."""
 
+    workspaces = [{"id": ALICE, "name": "alice", "kind": "home"}]
+    listed = 0  # requests for the workspace list
+
     def log_message(self, *args):
         pass
 
     def do_GET(self):
         if self.path == "/api/workspaces":
-            body = json.dumps({"workspaces": [{"id": ALICE, "name": "alice", "kind": "home"}]}).encode()
+            FakeCanvas.listed += 1
+            body = json.dumps({"workspaces": FakeCanvas.workspaces}).encode()
         elif self.path == "/data/{}/root1/peaks/a.bed".format(ALICE):
             body = BED_OF_ALICE
         else:
@@ -394,9 +501,10 @@ class InterfaceTests(unittest.TestCase):
     """GREAT's server over HTTP: its page and API, and GREAT's .php interfaces as rGREAT and scripts call them."""
 
     def setUp(self):
+        FakeCanvas.workspaces, FakeCanvas.listed = [{"id": ALICE, "name": "alice", "kind": "home"}], 0
         self.temporary = tempfile.TemporaryDirectory()
         root = Path(self.temporary.name)
-        self.canvas_httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeCanvas)
+        self.canvas_httpd =http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeCanvas)
         threading.Thread(target=self.canvas_httpd.serve_forever, daemon=True).start()
         self.service = great_service.GreatService(write_versions(root / "data"), root / "state", admins=["alice"])
         canvas = server.Canvas("http://127.0.0.1:{}".format(self.canvas_httpd.server_address[1]), "/genome-canvas/")
@@ -548,6 +656,122 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(len(listed), 2)
         status, _, text = self.request("GET", "/great/api/admin/jobs", headers=alice)
         self.assertEqual({r["ownerName"] for r in json.loads(text)["jobs"]}, {"alice"})
+
+    def test_a_new_workspace_is_found_before_the_cache_expires(self):
+        self.request("GET", "/great/api/status", headers={"X-Vizhub-Workspace": ALICE})  # the list is read and kept
+        bob = "manual-0123456789abcdef02"
+        FakeCanvas.workspaces = FakeCanvas.workspaces + [{"id": bob, "name": "bob", "kind": "manual"}]
+        payload = json.loads(self.request("GET", "/great/api/status", headers={"X-Vizhub-Workspace": bob})[2])
+        self.assertEqual(payload["workspace"]["name"], "bob")
+        listed = FakeCanvas.listed
+        for _ in range(4):  # an unknown id reads the list again at most every few seconds
+            self.request("GET", "/great/api/status", headers={"X-Vizhub-Workspace": "home-ffffffffffffffffff"})
+        self.assertLessEqual(FakeCanvas.listed - listed, 1)
+
+    def test_bad_inputs_are_reported_not_dropped(self):
+        for name, data in (("noend.csv", b"chrom,start,name\nchrA,100,a\n"),
+                           ("x.bed.gz", gzip.compress(b"chrA\t1\t2\n" * 100)[:-12]),
+                           ("x.zip", b"PK\x03\x04" + b"garbage" * 10)):
+            body, content_type = multipart({"assembly": "hg38", "fgFile": (name, data)})
+            status, _, text = self.request("POST", "/great/api/jobs", body, {"Content-Type": content_type})
+            self.assertEqual(status, 400, name)
+            self.assertTrue(json.loads(text)["error"])
+            body, content_type = multipart({"species": "hg38", "fgFile": (name, data)})
+            status, _, page = self.request("POST", "/great/public/cgi-bin/greatWeb.php", body, {"Content-Type": content_type})
+            self.assertEqual(status, 200, name)
+            self.assertIn("<b>Error details:</b>", page)
+
+    def test_unexpected_errors_answer_with_json(self):
+        def broken(owner, limit=50):
+            raise TypeError("a bug")
+        self.service.jobs_of = broken
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            status, content_type, text = self.request("GET", "/great/api/jobs")
+        self.assertEqual((status, content_type.split(";")[0]), (500, "application/json"))
+        self.assertIn("internal error", json.loads(text)["error"])
+        self.assertIn("TypeError: a bug", log.getvalue())
+
+    def test_exports_follow_the_annotation_count_range(self):
+        body, content_type = multipart({"assembly": "hg38", "fgText": "chrA\t5000\t5010\nchrA\t70000\t70010\n"})
+        job = json.loads(self.request("POST", "/great/api/jobs", body, {"Content-Type": content_type})[2])["job"]
+        export = "/great/api/jobs/{}/export.tsv".format(job["id"])
+        footer = lambda text: [line for line in text.splitlines() if line.startswith("# GO Biological Process")]
+        terms = lambda text: [line.split("\t")[1] for line in text.splitlines() if not line.startswith("#")]
+        text = self.request("GET", export)[2]  # every ontology, GREAT's default range
+        self.assertEqual((footer(text), terms(text)), (["# GO Biological Process\t3\t1\tInf"], ["T:1", "T:2", "G1", "G3"]))
+        text = self.request("GET", export + "?ontology=GOBiologicalProcess&minCount=2")[2]
+        self.assertEqual((footer(text), terms(text)), (["# GO Biological Process\t1\t2\tInf"], ["T:1"]))
+        text = self.request("GET", export + "?maxCount=1")[2]
+        self.assertEqual((footer(text), terms(text)), (["# GO Biological Process\t2\t1\t1"], ["T:2", "G1", "G3"]))
+        self.assertIn("# Ensembl Genes\t4\t1\t1", text)
+        self.assertEqual(self.request("GET", export + "?maxCount=many")[0], 400)
+
+    def test_unfinished_jobs(self):
+        folder = self.service.jobs_dir / "20260101-000000-abcdef12"  # left "running" by a stopped server
+        folder.mkdir(parents=True)
+        (folder / "job.json").write_text(json.dumps({"id": folder.name, "status": "running", "created": 1,
+                                                     "assembly": "hg38", "params": great.normalized_params({})}))
+        status, _, text = self.request("GET", "/great/api/jobs/{}/export.tsv".format(folder.name))
+        self.assertEqual(status, 404)
+        self.assertIn("has not finished", json.loads(text)["error"])
+        form = "outputDir=/scratch/great/tmp/results/{}.d/&ontoName=GOBiologicalProcess".format(folder.name)
+        status, _, text = self.request("POST", "/great/public/cgi-bin/downloadAllTSV.php", form,
+                                       {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 200)
+        self.assertIn("unable to locate a session", text)
+
+    def raw(self, data, timeout=5):
+        """(what the server sent on one connection for `data`, whether it closed the connection)."""
+        with socket.create_connection(("127.0.0.1", self.httpd.server_address[1]), timeout=timeout) as sock:
+            sock.sendall(data)
+            received = b""
+            while True:
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    return received, False
+                if not chunk:
+                    return received, True
+                received += chunk
+
+    def test_an_unread_body_is_never_taken_for_another_request(self):
+        smuggled = b"GET /great/api/health?second HTTP/1.1\r\nHost: x\r\n\r\n"
+        for method, path in (("GET", "/great/api/health"), ("HEAD", "/great/api/health"),
+                             ("DELETE", "/great/api/health"), ("POST", "/great/api/nothing"), ("OPTIONS", "/great/")):
+            head = "{} {} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n".format(method, path, len(smuggled))
+            received, closed = self.raw(head.encode() + smuggled)
+            self.assertTrue(closed, method)
+            self.assertEqual(received.count(b"HTTP/1.1 "), 1, (method, received))
+        chunked = b"GET /great/api/health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" + smuggled
+        received, closed = self.raw(chunked)
+        self.assertTrue(closed)
+        self.assertEqual(received.count(b"HTTP/1.1 "), 1)
+        # requests without a body, or whose body was read, keep the connection
+        received, closed = self.raw(b"GET /great/api/health HTTP/1.1\r\nHost: x\r\n\r\n" * 2, timeout=1)
+        self.assertEqual((received.count(b"HTTP/1.1 200"), closed), (2, False))
+        form = b"path=/scratch/great/tmp/results/20200101-000000-aaaaaaaa.d/GOBiologicalProcess.js"
+        post = "POST /great/public/cgi-bin/readJsFromFile.php HTTP/1.1\r\nHost: x\r\nContent-Type: " \
+               "application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n".format(len(form)).encode() + form
+        received, closed = self.raw(post + b"GET /great/api/health HTTP/1.1\r\nHost: x\r\n\r\n", timeout=1)
+        self.assertEqual((received.count(b"HTTP/1.1 200"), closed), (2, False))
+
+    def test_url_fetches_check_the_connected_address(self):
+        target = "127.0.0.1:{}".format(self.canvas_httpd.server_address[1])
+        for scheme in ("http", "https"):
+            with self.assertRaises(ValueError):
+                server.PUBLIC_OPENER.open("{}://{}/api/workspaces".format(scheme, target), timeout=5)
+        listed = FakeCanvas.listed
+        original = server.validate_public_url
+        server.validate_public_url = lambda url: url  # as if the name had resolved to a public address when checked
+        try:
+            status, _, text = self.request("GET", "/great/public/cgi-bin/greatStart.php?outputType=batch&requestSpecies="
+                                                  "hg38&requestURL=" + quote("http://{}/api/workspaces".format(target), safe=""))
+        finally:
+            server.validate_public_url = original
+        self.assertEqual(status, 400)
+        self.assertIn("private or local", text)
+        self.assertEqual(FakeCanvas.listed, listed)  # nothing was sent there
 
 
 
