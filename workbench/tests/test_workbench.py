@@ -292,6 +292,191 @@ class SharedDownloads(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.app.jobs.read_file(job, "f.txt")
 
+    def test_plans_stay_inside_the_destination(self):
+        import download
+        src = download.parse_input("http://example.org/../../delivery/")["sources"][0]
+        self.app.remember_source(self.guest, src)
+        dest = self.lab / "run2"
+        # a listing sent by the page is not used: only this server's own listing is
+        req = {"source": src["id"], "dest": str(dest),
+               "options": {"entries": [{"path": "../../../x.txt", "bytes": 1, "dir": False}]}}
+        plan = self.app.download("plan", req, self.guest)
+        self.assertEqual(plan["root"], str(dest / "delivery"))
+        self.assertIn("wb_no_link_above", plan["script"])  # a shared download: never through a link
+        with self.assertRaises(ValueError):  # '..' kept as a local folder
+            self.app.download("plan", dict(req, options={"strip_levels": 0}), self.guest)
+        # a symbolic link in the way (anyone can make one in a shared folder): refused before the job starts
+        dest.mkdir()
+        os.chmod(str(dest), 0o777)
+        (dest / "delivery").symlink_to(self.home)
+        with self.assertRaises(PermissionError):
+            self.app.download("run", dict(req, options={}), self.guest)
+        self.assertEqual(self.app.jobs.jobs, {})
+        # whatever the planner says, nothing is written outside the destination
+        seen = {}
+
+        def fake_plan(source, secrets_, selection, dest_, options):
+            seen.update(options)
+            return {"script": "true\n", "root": str(self.home), "files": []}
+        server.download = type("FakeDownload", (), {"plan": staticmethod(fake_plan)})
+        with self.assertRaises(PermissionError):
+            self.app.download("plan", dict(req, options={"lookup": {"samples": []}, "no_links": False}), self.guest)
+        self.assertNotIn("lookup", seen)
+        self.assertIs(seen["no_links"], True)
+        self.assertEqual(self.app.jobs.jobs, {})
+
+
+class Fixes(unittest.TestCase):
+    """Bulk and single-cell job scripts, job records and the API."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ.pop("OMICS_CANVAS_AUTH", None)
+        self.app = server.App(self.tmp.name, "", 60)
+        self.admin = {"user": remote.SERVICE_USER, "admin": True}
+        self.local = self.app.servers.default()["host"] in remote.LOCAL
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_rnaseq_again_with_other_samples(self):
+        root = Path(self.tmp.name)
+        (root / "src").mkdir()
+        (root / "wrap").mkdir()
+        (root / "wrap" / "RNAseq.sh").write_text('echo "RNAseq.sh $*"; ls fastq | tr "\\n" " "; echo\n')
+        for n in ("WT_1", "WT_2", "KO_1", "KO_2"):
+            for r in ("R1", "R2"):
+                (root / "src" / "{}_{}.fastq.gz".format(n, r)).write_text(n)
+
+        def run(names, lanes=()):
+            samples = [{"name": n, "group": n[:2], "r1": [str(root / "src" / "{}_R1.fastq.gz".format(n))] * (2 if n in lanes else 1),
+                        "r2": [str(root / "src" / "{}_R2.fastq.gz".format(n))] * (2 if n in lanes else 1)} for n in names]
+            body = pipelines.bulk_script({"assay": "rnaseq", "output": str(root / "out"), "samples": samples}, str(root / "wrap"))
+            return subprocess.run(["bash", "-Eeuo", "pipefail", "-c", body], capture_output=True, text=True)
+        self.assertEqual(run(["WT_1", "WT_2", "KO_1", "KO_2"]).returncode, 0)
+        proc = run(["WT_1", "KO_1", "KO_2"])  # WT_2 left out: its link from the first run is gone, not a sample
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(sorted(os.listdir(str(root / "out" / "fastq"))),
+                         sorted("{}_{}.fastq.gz".format(n, r) for n in ("WT_1", "KO_1", "KO_2") for r in ("R1", "R2")))
+        self.assertEqual((root / "out" / "meta.txt").read_text(), "Sample\tGroup\nKO_1\tKO\nKO_2\tKO\nWT_1\tWT\n")
+        self.assertEqual(run(["WT_1", "KO_1"], lanes=("KO_1",)).returncode, 0)  # KO_1 joined: a file, not a link
+        proc = run(["WT_1", "KO_2"])  # the joined KO_1 file is not removed: the run stops and says why
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("not samples of this run", proc.stderr)
+        self.assertTrue((root / "src" / "WT_2_R1.fastq.gz").exists())  # sources are never touched
+
+    def test_cutrun_cuttag_options(self):
+        for assay in ("cutrun", "cuttag"):
+            with self.assertRaises(ValueError):
+                bulk(assay, aligner="chromap")
+            with self.assertRaises(ValueError):
+                bulk(assay, paired=False)
+            self.assertTrue(bash_ok(bulk(assay))[0])
+        self.assertIn(" -c ", bulk("chipseq", aligner="chromap"))
+        self.assertIn(" -s ", bulk("chipseq", paired=False))
+
+    def test_cellranger_names(self):
+        def sc(mode, names, **extra):
+            p = {"mode": mode, "output": "/o", "genome": "hg38", "samples": [{"name": n, "prefix": "P", "dirs": ["/f"]} for n in names],
+                 "pairs": [{"name": n, "gex": {"prefix": "G", "dirs": ["/g"]}, "atac": {"prefix": "A", "dirs": ["/a"]}} for n in names]}
+            p.update(extra)
+            return pipelines.singlecell_script(p, "/w")
+        with self.assertRaises(ValueError):
+            sc("gex", ["HCASMC_0.5pct"])
+        with self.assertRaises(ValueError):
+            sc("atac", ["a" * 65])
+        with self.assertRaises(ValueError):
+            sc("multiome", ["a" * 65])
+        self.assertIn("--id " + "a" * 70, sc("gex", ["a" * 70]))  # the wrapper limits ATAC / ARC names only
+        self.assertIn("--id HCASMC_0_5pct", sc("gex", ["HCASMC_0_5pct"]))
+        with self.assertRaises(ValueError):  # Seurat on existing outputs: duplicated sample names
+            sc("gex", [], skip_count=True, existing=[{"name": "a", "outs": "/x/outs"}, {"name": "a", "outs": "/y/outs"}],
+               seurat={"run": True})
+        libs = fastq.group_10x(files("/x/HCASMC_0.5pct_S1_L001_R1_001.fastq.gz", "/x/HCASMC_0.5pct_S1_L001_R2_001.fastq.gz"))
+        self.assertEqual(libs[0]["name"], "HCASMC_0_5pct")
+        self.assertEqual(fastq.pair_multiome([dict(libs[0], kind="gex")])[0]["name"], "HCASMC_0_5pct")
+        self.assertEqual(fastq.run_name("x" * 80), "x" * 64)
+        need, tools = pipelines.singlecell_requirements({"mode": "gex", "rna_version": 9, "skip_count": True,
+                                                         "seurat": {"run": True}}, "/w")
+        self.assertEqual(tools, ["Rscript"])  # no Cell Ranger for the Seurat analysis of existing outputs
+
+    def test_reference_is_rds(self):
+        for path in ("/x/ref.h5ad", "/x/ref.h5seurat", "x/ref.rds"):
+            with self.assertRaises(ValueError):
+                self.app.reference({"path": path}, self.admin)
+        self.assertEqual(self.app.reference({"path": "/x/ref.RDS"}, self.admin), {"state": "none"})
+
+    def test_buckets_from_the_settings(self):
+        import download
+        saved = (download.DEFAULT_BUCKETS, server.BUILTIN_BUCKETS)
+        try:
+            server.BUILTIN_BUCKETS = {"lab-b": {"profile": "builtin", "region": "us-west-1"}}
+            parse = lambda: self.app.download("parse", {"text": "s3://lab-b/run/"}, self.admin)["sources"][0]  # noqa: E731
+            self.assertEqual((parse()["profile"], parse()["region"]), ("builtin", "us-west-1"))
+            self.app.settings.update({"buckets": {"lab-b": {"profile": "lab", "region": "us-east-2"}}})
+            self.assertEqual((parse()["profile"], parse()["region"]), ("lab", "us-east-2"))  # no restart needed
+            self.app.settings.update({"buckets": {}})
+            self.assertEqual((parse()["profile"], parse()["region"]), ("builtin", "us-west-1"))  # back to the built-in
+            self.assertEqual(server.BUILTIN_BUCKETS, {"lab-b": {"profile": "builtin", "region": "us-west-1"}})
+        finally:
+            download.DEFAULT_BUCKETS, server.BUILTIN_BUCKETS = saved
+
+    def test_continue_keeps_the_environment_lines(self):
+        started = []
+        self.app.jobs._launch = lambda job, files: started.append((job, files))  # nothing runs
+        qc = {"mode": "gex", "output": str(Path(self.tmp.name) / "sc"), "genome": "hg38",
+              "samples": [{"name": "s1", "prefix": "S1", "dirs": ["/f"]}], "seurat": {"run": True, "review": True}}
+        parent = self.app.singlecell("run", {"params": qc, "setup": "conda activate sc"}, self.admin)
+        self.assertEqual(self.app.jobs.get(parent["id"])["setup"], "conda activate sc")
+        self.app.singlecell("continue", {"job": parent["id"], "thresholds": [{"sample_id": "s1", "min_features": "200"}]},
+                            self.admin)
+        job, files = started[-1]
+        self.assertEqual(job["parent"], parent["id"])
+        self.assertIn("conda activate sc", files["setup.sh"][0].decode())
+        self.assertEqual(job["setup"], "conda activate sc")
+
+    def test_job_left_starting_by_a_restart(self):
+        if not self.local:
+            self.skipTest("not on a configured server")
+        record = {"id": "abcdefabcdef", "kind": "test", "title": "t", "owner": "x", "created": time.time(),
+                  "server": self.app.servers.default()["id"], "server_name": "here", "account": "", "auth": "key",
+                  "folder": self.tmp.name, "job_dir": str(Path(self.tmp.name) / "never-made"), "state": "starting",
+                  "step": "Starting", "pid": None, "email": "", "notified": False, "params": {}}
+        (Path(self.tmp.name) / "jobs" / "abcdefabcdef.json").write_text(json.dumps(record))
+        app = server.App(self.tmp.name, "", 60)  # the service started again
+        job = app.jobs.get("abcdefabcdef")
+        app.jobs.launching.add(job["id"])
+        app.jobs.tick()
+        self.assertEqual(job["state"], "starting")  # its start is under way: left alone
+        app.jobs.launching.clear()
+        app.jobs.tick()
+        self.assertEqual(job["state"], "failed")  # it never started (no job folder)
+        app.jobs.remove(job)
+        self.assertNotIn("abcdefabcdef", app.jobs.jobs)
+
+    def test_remote_log_offsets_count_bytes(self):
+        if not self.local:
+            self.skipTest("not on a configured server")
+        d = Path(self.tmp.name) / "job"
+        d.mkdir()
+        (d / "log").write_bytes(b"ok \xff\xfe bad\n\xc3\xa9t\xc3\xa9\n")  # no run.sh: read on the server, not here
+        job = {"id": "abcdefabcdef", "auth": "key", "account": "", "server": self.app.servers.default()["id"], "job_dir": str(d)}
+        text, offset, size = self.app.jobs.log(job, 0)
+        self.assertEqual((offset, size), (16, 16))
+        self.assertTrue(text.endswith("été\n"))
+        self.assertEqual(self.app.jobs.log(job, offset)[:2], ("", 16))
+
+    def test_svg_is_sandboxed(self):
+        out = Path(self.tmp.name) / "out"
+        out.mkdir()
+        (out / "fig.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")
+        job = {"id": "abcdefabcdef", "owner": self.admin["user"], "auth": "key", "account": "", "folder": str(out),
+               "job_dir": str(out / ".omics-workbench" / "abcdefabcdef"), "server": self.app.servers.default()["id"]}
+        self.app.jobs.jobs[job["id"]] = job
+        data, ctype, headers = self.app.api_jobs("GET", [job["id"], "file"], {"name": "fig.svg"}, {}, self.admin)
+        self.assertEqual((ctype, headers), ("image/svg+xml", {"Content-Security-Policy": "sandbox"}))
+        self.assertEqual(len(self.app.api_jobs("GET", [job["id"], "file"], {"name": "fig.svg"}, {}, self.admin)), 3)
+
 
 class Gateway(unittest.TestCase):
     def test_routes_and_forwarded_for(self):

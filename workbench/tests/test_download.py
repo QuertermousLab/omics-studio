@@ -419,6 +419,67 @@ class PlanGeo(unittest.TestCase):
                           {"lookup": GEO_FIXTURE})
 
 
+class PathSafety(unittest.TestCase):
+    """No local path leaves the destination: '..' in the source path, in a listing, in a selection, in GEO names."""
+
+    def test_kept_source_folders_with_dotdot(self):
+        for text, opts in (("http://example.org/../../outside/", {"strip_levels": 0}),
+                           ("http://example.org/x/../../outside/..", {"keep_levels": 3}),
+                           ("http://example.org/%2e%2e/%2E%2E/outside/", {"strip_levels": 0}),
+                           ("s3://example-delivery/../../outside/", {"strip_levels": 0})):
+            src, _ = only(text)
+            with self.assertRaises(ValueError, msg=text):
+                download.plan(src, {}, None, "/data/dest", opts)
+        # only the delivered folder kept (the default): the '..' above it never becomes a local folder
+        src, _ = only("http://example.org/../../outside/")
+        p = download.plan(src, {}, None, "/data/dest", {})
+        self.assertEqual(p["root"], "/data/dest/outside")
+        # wget resolves '..' in the URL before cutting folders: the cut counts what it keeps
+        self.assertIn("--cut-dirs=1 ", p["script"])
+
+    def test_listing_and_selection(self):
+        src, _ = only("ftp://ftp.example.org/pub/run/")
+        for bad in ("../../x.fastq.gz", "/etc/x", "a/../../x", "a/.."):
+            with self.assertRaises(ValueError, msg=bad):
+                download.plan(src, {}, None, "/data/dest", {"entries": [{"path": bad, "bytes": 1, "dir": False}]})
+        with self.assertRaises(ValueError):
+            download.plan(src, {}, ["../x"], "/data/dest", {})
+        ok = download.plan(src, {}, None, "/data/dest", {"entries": [{"path": "a/..b/c.fastq.gz", "bytes": 1,
+                                                                      "dir": False}]})
+        self.assertEqual(ok["files"][0]["dest"], "/data/dest/run/a/..b/c.fastq.gz")
+
+    def test_geo_names(self):
+        info = json.loads(json.dumps(GEO_FIXTURE))
+        info["samples"][0]["runs"][0]["fastq"][0]["name"] = ".."
+        info["samples"][0]["supplementary"][0]["name"] = "../../x.txt"
+        info["series_supplementary"][0]["name"] = ".."
+        src = download.parse_input("GSE100118")["sources"][0]
+        p = download.plan(src, {}, None, "/data/geo", {"lookup": info})
+        for f in p["files"]:
+            self.assertTrue(f["dest"].startswith("/data/geo/GSE100118/"), f["dest"])
+            self.assertNotIn("..", f["dest"].split("/"))
+        sel = download.plan(src, {}, [{"type": "supplementary", "gsm": "GSM2672119"}], "/data/geo", {"lookup": info})
+        self.assertEqual([f["dest"] for f in sel["files"]], ["/data/geo/GSE100118/supplementary/x.txt"])
+        info["samples"][1]["runs"][0]["run"] = "../../SRR1"
+        with self.assertRaises(ValueError):
+            download.plan(src, {}, None, "/data/geo", {"lookup": info})
+
+    def test_recursion_depth_and_link_guard(self):
+        src, _ = only("https://example.org/delivery/")
+        s = download.plan(src, {}, None, "/data/d", {"method": "wget"})["script"]
+        self.assertIn(" -r -l inf -np ", s)  # wget's default depth (5) left deeper files out
+        self.assertNotIn("wb_no_link", s)  # only for downloads into shared folders
+        guarded = download.plan(src, {}, None, "/data/d", {"method": "wget", "no_links": True})["script"]
+        self.assertLess(guarded.index("wb_no_link_above /data/d/delivery"), guarded.index("wb_step 'Preparing /data/d/delivery'"))
+        self.assertTrue(bash_syntax_ok(guarded)[0], bash_syntax_ok(guarded)[1])
+        s3, _ = only(S3_EXAMPLE)
+        self.assertIn("wb_no_link_below", download.plan(s3, {}, None, "/data/d", {"no_links": True})["script"])
+        geo = download.parse_input("GSE100118")["sources"][0]
+        g = download.plan(geo, {}, None, "/data/geo", {"lookup": GEO_FIXTURE, "no_links": True})["script"]
+        self.assertIn("wb_no_link_below /data/geo/GSE100118", g)
+        self.assertTrue(bash_syntax_ok(g)[0])
+
+
 class _Handler(http.server.SimpleHTTPRequestHandler):
     auth = None
 
@@ -519,6 +580,44 @@ class EndToEndLocalHttp(unittest.TestCase):
         proc = self.run_plan(p)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("md5 MISMATCH", proc.stdout)
+
+    def test_deep_folders(self):
+        deep = os.path.join(self.served, "delivery", "run 1", "a", "b", "c", "d", "e", "f")
+        os.makedirs(deep)
+        with open(os.path.join(deep, "deep.fastq.gz"), "wb") as handle:
+            handle.write(b"deep")
+        src = self.source()
+        http_index = next(i for i, t in enumerate(src["transports"]) if t["scheme"] == "http")
+        p = download.plan(src, src["secrets"], None, os.path.join(self.tmp, "dest"),
+                          {"transport": http_index, "method": "wget", "verify_md5": False})
+        proc = self.run_plan(p)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(p["root"], "run 1", "a", "b", "c", "d", "e", "f", "deep.fastq.gz")))
+
+    def test_shared_folder_refuses_links(self):
+        src = self.source()
+        http_index = next(i for i, t in enumerate(src["transports"]) if t["scheme"] == "http")
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        dest = os.path.join(self.tmp, "dest")
+        opts = {"transport": http_index, "method": "wget", "no_links": True, "verify_md5": False}
+        root = download.plan(src, src["secrets"], None, dest, opts)["root"]
+        os.makedirs(root)
+        os.symlink(outside, os.path.join(root, "run 1"))  # planted inside the folder the download writes to
+        proc = self.run_plan(download.plan(src, src["secrets"], None, dest, opts))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("is a symbolic link", proc.stderr)
+        self.assertEqual(os.listdir(outside), [])
+        os.unlink(os.path.join(root, "run 1"))
+        os.rmdir(root)
+        os.symlink(outside, root)  # the folder itself
+        proc = self.run_plan(download.plan(src, src["secrets"], None, dest, opts))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("is a symbolic link", proc.stderr)
+        self.assertEqual(os.listdir(outside), [])
+        os.unlink(root)
+        proc = self.run_plan(download.plan(src, src["secrets"], None, dest, opts))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_wrong_password_fails(self):
         src = self.source()

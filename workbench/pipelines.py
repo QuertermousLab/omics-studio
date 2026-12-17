@@ -50,8 +50,21 @@ def name_ok(name):
     return name
 
 
+def cellranger_id_ok(name, mode):
+    """A Cell Ranger run name (cellranger.sh --id): letters, digits, _ and - only; at most 64 characters for ATAC and
+    multiome (the wrapper's rules)."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name or ""):
+        raise ValueError("Cell Ranger run names may use letters, digits, _ and - only, no dots (got {!r})".format(name))
+    if mode != "gex" and len(name) > 64:
+        raise ValueError("Cell Ranger ATAC / ARC run names have at most 64 characters ({!r} has {})".format(name, len(name)))
+    return name
+
+
 def fastq_links(samples, paired):
-    lines = ["mkdir -p fastq", "wb_step 'Linking FASTQ files into fastq/'"]
+    lines = ["mkdir -p fastq", "wb_step 'Linking FASTQ files into fastq/'",
+             "# links made by an earlier run in this folder (other samples) would be read as samples too: remove them",
+             "# (links only, in this folder only; this run's are made again below)",
+             "find fastq -maxdepth 1 -type l -name '*.fastq.gz' -delete"]
     for s in samples:
         n = name_ok(s["name"])
         lines.append("wb_fastq {} {}".format(q("fastq/{}_R1.fastq.gz".format(n) if paired else "fastq/{}.fastq.gz".format(n)),
@@ -91,6 +104,15 @@ def bulk_script(p, wrappers):
         if len(set(groups.values())) < 2:
             raise ValueError("DESeq2 needs at least two groups")
         lines.append("declare -A GROUP=({})".format(" ".join("[{}]={}".format(q(n), q(g)) for n, g in groups.items())))
+        want = " ".join("[{}]=1".format(q(f)) for n in groups for f in reads(n, True))
+        lines += ["# RNAseq.sh reads every FASTQ in fastq/: files left there by an earlier run (not links) would be samples too",
+                  "declare -A WANT=({})".format(want), "extra=()",
+                  "for f in fastq/*_R1.fastq.gz fastq/*_R1.fq.gz fastq/*_1.fastq.gz fastq/*_1.fq.gz "
+                  "fastq/*_R2.fastq.gz fastq/*_R2.fq.gz fastq/*_2.fastq.gz fastq/*_2.fq.gz; do",
+                  "  if [ -e \"$f\" ] && [ -z \"${WANT[$f]:-}\" ]; then extra+=(\"$f\"); fi",
+                  "done",
+                  "if [ ${#extra[@]} -gt 0 ]; then echo \"fastq/ holds FASTQ files that are not samples of this run (from an "
+                  "earlier run?): ${extra[*]}. Remove them or choose another output folder.\" >&2; exit 1; fi"]
         lines += ["printf 'Sample\\tGroup\\n' > meta.txt",
                   "# the order RNAseq.sh reads the files in (the same glob), so meta.txt matches featureCounts' columns",
                   "for f in fastq/*_R1.fastq.gz; do n=${f##*/}; n=${n%_R1.fastq.gz}; printf '%s\\t%s\\n' \"$n\" \"${GROUP[$n]}\" >> meta.txt; done",
@@ -118,6 +140,13 @@ def bulk_script(p, wrappers):
 
     # ChIP-seq family and ATAC-seq: one wrapper run per sample
     script = "ATACseq.sh" if assay == "atacseq" else "ChIPseq.sh"
+    if assay in ("cutrun", "cuttag"):
+        # ChIPseq.sh refuses -s and -c together with -R / -T
+        label = "CUT&RUN" if assay == "cutrun" else "CUT&Tag"
+        if not paired:
+            raise ValueError("{} needs paired-end reads (ChIPseq.sh -{} is paired-end only)".format(label, "R" if assay == "cutrun" else "T"))
+        if (p.get("aligner") or "") == "chromap":
+            raise ValueError("{} aligns with Bowtie2: chromap cannot be used with it".format(label))
     common = ["-g", genome, "-t", str(threads)]
     if not paired:
         common.append("-s")
@@ -217,12 +246,14 @@ def singlecell_script(p, wrappers):
         runs = [{"name": name_ok(s["name"]), "outs": s["outs"]} for s in p.get("existing") or []]
         if not runs:
             raise ValueError("Choose the Cell Ranger outputs to analyse")
+        if len({r["name"] for r in runs}) != len(runs):
+            raise ValueError("Sample names must be unique")
     else:
         items = p.get("pairs") if mode == "multiome" else p.get("samples")
         items = [s for s in items or [] if s.get("include", True)]
         if not items:
             raise ValueError("Choose at least one sample")
-        names = [name_ok(s["name"]) for s in items]
+        names = [cellranger_id_ok(name_ok(s["name"]), mode) for s in items]
         if len(set(names)) != len(names):
             raise ValueError("Run names must be unique")
         lines += ["total={}".format(len(items)), "i=0"]
@@ -252,7 +283,7 @@ def singlecell_script(p, wrappers):
                       "  " + cmd, "fi"]
             runs.append({"name": n, "outs": "{}/{}/outs".format(p["output"].rstrip("/"), n)})
         if p.get("aggr") and len(items) > 1:
-            agg = "aggr_" + safe_name(p.get("aggr_name") or "all")
+            agg = cellranger_id_ok("aggr_" + safe_name(p.get("aggr_name") or "all"), mode)
             rows = {"gex": "sample_id,molecule_h5", "atac": "library_id,fragments,cells",
                     "multiome": "library_id,atac_fragments,per_barcode_metrics,gex_molecule_info"}[mode]
             files = {"gex": ["molecule_info.h5"], "atac": ["fragments.tsv.gz", "singlecell.csv"],
@@ -353,7 +384,7 @@ def singlecell_requirements(p, wrappers):
         if v.get(key):
             need.append(("reference ({})".format(genome.lower()), v[key]))
     tools = [] if p.get("skip_count") else list(SC_TOOLS[mode])
-    if p.get("mode") == "gex" and str(p.get("rna_version") or 10) != "10":
+    if p.get("mode") == "gex" and str(p.get("rna_version") or 10) != "10" and not p.get("skip_count"):
         tools = ["cellranger{}".format(int(p["rna_version"]))]
     s = p.get("seurat") or {}
     if s.get("run"):

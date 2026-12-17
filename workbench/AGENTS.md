@@ -21,7 +21,9 @@ User documentation: [README.md](README.md). The repository rules in [../AGENTS.m
   the user's decision, 2026-11-13) runs in the service's account (quanyiz) for anyone signed in, with `umask 0000`.
   Such a job (`shared: true`) keeps its job folder in `jobs.PRIVATE_RUNS` (`state/workbench/runs`, mode 700; not in
   the home, which the user wants left alone) and never reads files through the service (`read_file` refuses): the
-  shared folders are writable by everyone, so a job folder there could be swapped for links or fake pid files. Download secrets (delivery passwords) go to the job in `secrets.env` (mode 600, deleted by
+  shared folders are writable by everyone, so a job folder there could be swapped for links or fake pid files. It never
+  writes through a symbolic link (`no_link_on_the_way` before it starts, `options["no_links"]` in its script), and no
+  download writes outside its destination (`..` refused in `download.py`, `inside_destination` in `server.py`). Download secrets (delivery passwords) go to the job in `secrets.env` (mode 600, deleted by
   `run.sh` as it starts). Keep it that way.
 - Every value from a page reaches a script through `shlex.quote`; sample and group names are checked (`name_ok`).
 - The pipelines are the lab's [Pipelines-Wrappers](https://github.com/QuertermousLab/Pipelines-Wrappers) (settings

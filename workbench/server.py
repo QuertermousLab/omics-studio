@@ -45,6 +45,8 @@ try:
     import download  # noqa: E402
 except ImportError:  # written separately; the download page says so
     download = None
+# the download module's own bucket table, before any settings: what a bucket removed from the settings falls back to
+BUILTIN_BUCKETS = {k: dict(v) for k, v in (getattr(download, "DEFAULT_BUCKETS", None) or {}).items()}
 
 REPO = APP_DIR.parent
 PAGE = REPO / "hub" / "static" / "workbench.html"
@@ -103,6 +105,29 @@ def shared_folder(path):
     except OSError:
         return False
     return os.path.realpath(q) == q and stat.S_ISDIR(info.st_mode) and bool(info.st_mode & stat.S_IWOTH)
+
+
+def inside_destination(dest, plan):
+    """Refuse a download plan whose folder or files are not below the destination (compared as normalised paths)."""
+    base = os.path.normpath(dest or "/")
+    for path in [plan.get("root")] + [f.get("dest") for f in plan.get("files") or []]:
+        if not path:
+            continue
+        p = os.path.normpath(path)
+        if p != base and not p.startswith(base.rstrip("/") + "/"):
+            raise PermissionError("The download would write outside {}: {}".format(base, path))
+
+
+def no_link_on_the_way(path):
+    """For a download into a shared folder: refuse when the folder it writes to, or one above it, is a symbolic link
+    (anyone can make links in a shared folder). The job's script checks again, and below the folder, as it starts."""
+    p = "/"
+    for part in os.path.normpath(path).strip("/").split("/"):
+        p = os.path.join(p, part)
+        if os.path.islink(p):
+            raise PermissionError("{} is a symbolic link: downloads into shared folders never write through links".format(p))
+        if not os.path.lexists(p):
+            break
 
 
 def load_gate():
@@ -182,11 +207,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
-    def send_body(self, body, content_type, status=200):
+    def send_body(self, body, content_type, status=200, headers=None):
         body = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -256,8 +283,8 @@ class Handler(BaseHTTPRequestHandler):
             if not path.startswith("/workbench/api/"):
                 return self.send_json({"error": "Not found"}, 404)
             result = self.app.api(method, path[len("/workbench/api/"):], query, self.read_json if method == "POST" else dict, who)
-            if isinstance(result, tuple):  # (bytes, content type)
-                return self.send_body(result[0], result[1])
+            if isinstance(result, tuple):  # (bytes, content type[, more headers])
+                return self.send_body(result[0], result[1], headers=result[2] if len(result) > 2 else None)
             self.send_json(result)
         except PermissionError as error:
             self.send_json({"error": str(error)}, 403)
@@ -502,7 +529,7 @@ class App:
         return self.jobs.public(self.jobs.create(
             who, kind, title, server["id"], account, password, folder, body,
             setup=(self.settings.get("setup") or "") + "\n" + (b.get("setup") or ""), email=b.get("email") or "",
-            shared=shared, **extra))
+            shared=shared, job_setup=b.get("setup") or "", **extra))
 
     def bulk(self, action, b, who):
         p = b.get("params") or {}
@@ -541,7 +568,9 @@ class App:
             p["aggr"] = False
             body = ("printf '%s' {} > {}\n".format(pipelines.q(tsv), pipelines.q(s["thresholds_file"])) +
                     pipelines.singlecell_script(p, self.wrappers()))
-            return self.start_job(dict(b, server=parent["server"], account=parent["account"]), who, "singlecell",
+            # the QC job's own environment lines (e.g. conda activate ...) again, unless the request gives others
+            setup = b.get("setup") or parent.get("setup") or ""
+            return self.start_job(dict(b, server=parent["server"], account=parent["account"], setup=setup), who, "singlecell",
                                   "Seurat analysis (reviewed QC): {}".format(Path(p["output"]).name), p["output"], body,
                                   params=p, parent=parent["id"])
         body = pipelines.singlecell_script(p, self.wrappers())
@@ -571,8 +600,13 @@ class App:
         if download is None:
             raise ValueError("The download module is not installed yet")
         if hasattr(download, "DEFAULT_BUCKETS"):
+            # the settings decide on every request (a bucket changed or removed in Admin → Workbench applies at once);
+            # rebinding the name, never changing the module's own table, keeps its built-in entries as the fallback
+            buckets = {k: dict(v) for k, v in BUILTIN_BUCKETS.items()}
             for bucket, conf in (self.settings.get("buckets") or {}).items():
-                download.DEFAULT_BUCKETS.setdefault(bucket, conf)
+                if isinstance(conf, dict):
+                    buckets[bucket] = dict(buckets.get(bucket, {}), **conf)
+            download.DEFAULT_BUCKETS = buckets
         if action == "parse":
             result = download.parse_input(b.get("text") or "")
             out = []
@@ -593,20 +627,28 @@ class App:
             source["listing"] = listing  # the exact preview, and which transport worked
             return listing
         options = dict(b.get("options") or {})
-        if source.get("listing") and "entries" not in options:
+        # what the listing and the GEO lookup found is this server's to give, never the page's: a listing or lookup
+        # sent with the request could name files anywhere
+        for key in ("entries", "lookup", "no_links", "_selection"):
+            options.pop(key, None)
+        if source.get("listing"):
             options["entries"] = source["listing"].get("entries")
             options["transport"] = source["listing"].get("transport_index")
-        plan = download.plan(source, secrets_, b.get("selection"), (b.get("dest") or "").rstrip("/"), options)
+        dest = (b.get("dest") or "").rstrip("/")
+        # no account given: the lab's shared folders under /nfs are writable by everyone, so the download runs in
+        # this service's account (files writable by everyone too, as the folders); a home folder needs your account
+        shared = not b.get("password") and not who.get("admin")
+        options["no_links"] = shared  # anyone can make links in a shared folder: the script never writes through one
+        plan = download.plan(source, secrets_, b.get("selection"), dest, options)
+        inside_destination(dest, plan)
         if action == "plan":
             return {k: v for k, v in plan.items() if k != "secrets"}
         if action == "run":
-            dest = (b.get("dest") or "").rstrip("/")
-            # no account given: the lab's shared folders under /nfs are writable by everyone, so the download runs in
-            # this service's account (files writable by everyone too, as the folders); a home folder needs your account
-            shared = not b.get("password") and not who.get("admin")
             if shared and not shared_folder(dest):
                 raise PermissionError("{} is not a shared folder (one under /nfs that everyone can write to, reached "
                                       "through no link): give your THOR account and password to download there".format(dest))
+            if shared:
+                no_link_on_the_way(plan.get("root") or dest)
             env = {"WB_SECRET_" + k if not k.startswith("WB_SECRET_") else k: v for k, v in (plan.get("secrets") or {}).items()}
             title = b.get("title") or "Download {} → {}".format(source.get("label") or source.get("kind"), plan.get("root") or b.get("dest"))
             params = {"source": {k: v for k, v in source.items() if k not in ("secrets", "listing", "lookup")}, "dest": b.get("dest"),
@@ -620,8 +662,9 @@ class App:
 
     def reference(self, b, who):
         path = (b.get("path") or "").strip()
-        if not path.startswith("/") or not path.lower().endswith((".rds", ".h5ad", ".h5seurat")):
-            raise ValueError("Give the full path of a reference .rds (Seurat) file")
+        if not path.startswith("/") or not path.lower().endswith(".rds"):
+            # the analysis reads the reference with readRDS: .h5ad / .h5seurat files would fail there
+            raise ValueError("Give the full path of a reference .rds (Seurat) file: .h5ad and .h5seurat cannot be read")
         with self.lock:
             entry = self.inspections.get(path)
             if entry and entry["state"] == "done" and entry.get("mtime") == _mtime(path):
@@ -682,6 +725,9 @@ class App:
             ctype = types.get(Path(name).suffix.lower(), "text/plain; charset=utf-8")
             if ctype.startswith("text/html"):
                 ctype = "text/plain; charset=utf-8"  # never render job output as a page of this site
+            if ctype == "image/svg+xml":
+                # an SVG opened by itself is a document that can run scripts: shown, but sandboxed (no scripts)
+                return data, ctype, {"Content-Security-Policy": "sandbox"}
             return data, ctype
         if action == "poll" and method == "POST":
             self.jobs.poll(job)

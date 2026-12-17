@@ -48,7 +48,9 @@ The source folder is the transport path (or the s3 key, or the account name for 
 only its last component (the delivered folder) is kept.  ``options["strip_levels"]`` removes that many leading
 components instead (as ``wget --cut-dirs``), ``options["keep_levels"]`` keeps that many trailing ones (as the
 ``levels`` argument of ``aws_download``).  GEO / SRA downloads go to ``<root>/fastq/`` and
-``<root>/supplementary/`` with ``<root> = <dest>/[<subfolder>/]<accession>``.
+``<root>/supplementary/`` with ``<root> = <dest>/[<subfolder>/]<accession>``.  No local path leaves ``<dest>``: a kept
+source folder or a listed path with ``..`` is refused.  ``options["no_links"]`` (the server sets it for downloads into
+shared folders) makes the script refuse to start when a symbolic link is on the way to, or inside, what it writes.
 """
 
 import base64
@@ -74,9 +76,9 @@ __all__ = ["DEFAULT_BUCKETS", "parse_input", "geo_lookup", "list_remote", "plan"
 USER_AGENT = "omics-workbench/1.0"
 SECRET_ENV_PREFIX = "WB_SECRET_"
 
-#: s3 bucket -> AWS profile and region (as in the ``aws_download`` shell helper).  The server adds entries from
-#: its settings (``DEFAULT_BUCKETS.setdefault(bucket, {"profile": ..., "region": ...})``); unknown buckets use the
-#: ``default`` profile and the region AWS reports for the bucket.
+#: s3 bucket -> AWS profile and region (as in the ``aws_download`` shell helper).  The server rebinds it on every
+#: request to these entries updated with its settings' buckets (``{"profile": ..., "region": ...}``); unknown buckets
+#: use the ``default`` profile and the region AWS reports for the bucket.
 DEFAULT_BUCKETS = {}  # the lab's buckets are set in Admin → Workbench (state/workbench/settings.json, not in git)
 
 DEFAULT_PORTS = {"sftp": 22, "ftp": 21, "ftps": 21, "http": 80, "https": 443, "s3": 443}
@@ -1600,6 +1602,23 @@ def _norm_rel(rel, what="a path"):
     return "/".join(parts)
 
 
+def _check_entry_path(path):
+    """A path from a listing (relative to the source folder) becomes a local path below the destination: it must not
+    be absolute or go up with '..' (a server can send any name)."""
+    path = str(path or "")
+    if "\0" in path or path.startswith("/") or ".." in path.split("/"):
+        raise ValueError("The listing has a path that would leave the destination folder: %r" % path[:200])
+    return path
+
+
+def _local_file_name(name):
+    """A remote file name used as one local file name (GEO / ENA): no '/', never '.' or '..'."""
+    name = str(name or "")
+    if not name or "/" in name or "\0" in name or name in (".", ".."):
+        return _safe_name(name, 200)
+    return name
+
+
 def _primary_transport(source, options):
     ts = source.get("transports") or []
     idx = (options or {}).get("transport")
@@ -1638,12 +1657,19 @@ def _final_root(source, dest, options):
     else:
         strip = len(comps) if name else len(comps) - 1
     strip = max(0, min(len(comps), strip))
+    kept = comps[strip:]
+    # the kept part of the source path becomes local folders: '..' there would leave the destination
+    if ".." in kept or name == "..":
+        raise ValueError("The part of the source path kept as folders contains '..': keep fewer of its levels "
+                         "or give the source's real path")
     sub = _norm_rel(options.get("subfolder"), "The subfolder") if options.get("subfolder") else ""
-    parts = [dest] + ([sub] if sub else []) + comps[strip:]
+    parts = [dest] + ([sub] if sub else []) + kept
     return posixpath.join(*parts), name
 
 
 def _selected_entries(entries, selection):
+    for e in entries:
+        _check_entry_path(e.get("path"))
     if selection is None:
         return [e for e in entries if not e.get("dir")]
     out = []
@@ -1752,6 +1778,8 @@ def _geo_preview(source, dest, selection, options):
         nruns = len(s.get("runs") or [])
         for run in s.get("runs") or []:
             rid = run["run"]
+            if not re.fullmatch(r"[SED]RR\d+", rid or ""):
+                raise ValueError("Not a run accession: %r" % str(rid)[:40])
             fq = run.get("fastq") or []
             chosen = [f for f in fq if everything or rid in sel_runs or f["url"] in sel_urls or
                       f.get("ftp_url") in sel_urls]
@@ -1770,7 +1798,7 @@ def _geo_preview(source, dest, selection, options):
                         prefix += "_" + rid
                     name = prefix + _fastq_suffix(f["name"], rid, len(fq) or len(chosen)) + ".fastq.gz"
                 else:
-                    name = f["name"]
+                    name = _local_file_name(f["name"])
                 path = unique(posixpath.join(root, "fastq", name))
                 item = {"type": "fastq", "run": rid, "gsm": s.get("gsm"), "url": f.get("url"), "name": f["name"]}
                 files.append({"src": f.get("url") or ("SRA " + rid), "dest": path, "bytes": f.get("bytes"),
@@ -1780,15 +1808,14 @@ def _geo_preview(source, dest, selection, options):
             runs_plan.append(entry)
         for f in s.get("supplementary") or []:
             if f["url"] in sel_urls or f.get("ftp_url") in sel_urls or s.get("gsm") in sel_gsm_supp:
-                path = unique(posixpath.join(root, "supplementary", _safe_name(f["name"], 200)
-                                             if "/" in f["name"] else f["name"]))
+                path = unique(posixpath.join(root, "supplementary", _local_file_name(f["name"])))
                 files.append({"src": f["url"], "dest": path, "bytes": f.get("bytes"), "md5": None,
                               "bytes_approx": True,
                               "item": {"type": "supplementary", "gsm": s.get("gsm"), "url": f["url"]},
                               "urls": [u for u in (f["url"], f.get("ftp_url")) if u]})
     for f in info.get("series_supplementary") or []:
         if everything or f["url"] in sel_urls or f.get("ftp_url") in sel_urls:
-            path = unique(posixpath.join(root, "supplementary", f["name"]))
+            path = unique(posixpath.join(root, "supplementary", _local_file_name(f["name"])))
             files.append({"src": f["url"], "dest": path, "bytes": f.get("bytes"), "md5": None,
                           "bytes_approx": bool(f.get("bytes_approx", f.get("bytes") is not None)),
                           "item": {"type": "supplementary", "url": f["url"]},
@@ -2049,8 +2076,41 @@ wb_finish() {
 '''
 
 
+LINK_GUARD_BASH = r'''
+# a download into a shared folder: any account can make symbolic links there, so never write through one
+wb_no_link_above() {  # PATH...: refuse when PATH or a folder above it is a symbolic link
+  local p q
+  for p in "$@"; do
+    q=$p
+    while [ -n "$q" ] && [ "$q" != / ] && [ "$q" != . ]; do
+      if [ -L "$q" ]; then printf 'FAILED: %s is a symbolic link: downloads into shared folders never write through links\n' "$q" >&2; exit 1; fi
+      q=$(dirname -- "$q")
+    done
+  done
+}
+wb_no_link_below() {  # DIR...: refuse when there is a symbolic link anywhere below DIR
+  local d l
+  for d in "$@"; do
+    [ -d "$d" ] || continue
+    l=$(find "$d" -type l -print -quit 2>/dev/null) || true
+    if [ -n "$l" ]; then printf 'FAILED: %s is a symbolic link inside the destination: downloads into shared folders never write through links (remove it or choose another folder)\n' "$l" >&2; exit 1; fi
+  done
+}
+'''
+
+
 def _q(value):
     return shlex.quote(str(value))
+
+
+def _link_guard(options, above, below):
+    """bash refusing symbolic links where the download writes (options["no_links"]: a shared folder, see the server)."""
+    if not options.get("no_links"):
+        return ""
+    out = LINK_GUARD_BASH + "wb_no_link_above %s\n" % " ".join(_q(p) for p in above)
+    if below:
+        out += "wb_no_link_below %s\n" % " ".join(_q(d) for d in below)
+    return out
 
 
 def _header(source, root, options, secrets_used):
@@ -2178,8 +2238,12 @@ def _transport_block(i, t, items, files, options, secret_ref):
                 remote = _remote_join(t, it["rel"])
                 if it["dir"]:
                     url = _http_url(t, remote, True)
-                    cut = len(_components(urllib.parse.urlsplit(url).path))
-                    fn.append("  wb_wget %s %s -c -r -np -nH --cut-dirs=%d --reject 'index.html*' -nv --tries=5 "
+                    # wget resolves '.' and '..' in the URL before cutting directories: count what it keeps
+                    cut = 0
+                    for c in _components(urllib.parse.urlsplit(url).path):
+                        cut = max(0, cut - 1) if c == ".." else cut + 1
+                    # -l inf: wget's default recursion depth (5) would silently leave deeper files out
+                    fn.append("  wb_wget %s %s -c -r -l inf -np -nH --cut-dirs=%d --reject 'index.html*' -nv --tries=5 "
                               "--waitretry=30 --timeout=60 -P %s -- %s || return 1"
                               % (_q(user) if user else "''", _q(sec) if sec else "''", cut, _q(it["local"]), _q(url)))
                 else:
@@ -2241,6 +2305,7 @@ def _remote_script(source, root, preview, options, secrets):
         raise ValueError("Method %r cannot be used with %s" % (options.get("method"),
                                                                ", ".join(t["scheme"] for _i, t in transports)))
     script = _header(source, root, options, used_secrets) + VERIFY_BASH + FINISH_BASH
+    script += _link_guard(options, [root] + [it["local"] for it in items], [it["local"] for it in items])
     script += "\n".join(blocks)
     script += "\nwb_step %s\n" % _q("Preparing " + root)
     dirs = sorted({it["local"] if it["dir"] else posixpath.dirname(it["local"]) for it in items} | {root})
@@ -2296,6 +2361,7 @@ def _s3_script(source, root, preview, options):
     selection = [it for it in items if it["rel"]]
     parallel = max(1, int(options.get("parallel") or 16))
     s = _header(source, root, options, []) + VERIFY_BASH + FINISH_BASH
+    s += _link_guard(options, [root] + [it["local"] for it in items], [it["local"] for it in items])
     s += "export AWS_PROFILE=%s\n" % _q(profile)
     if region:
         s += "WB_REGION=%s\n" % _q(region)
@@ -2391,6 +2457,7 @@ def _geo_script(source, root, preview, options):
         for u in f.get("urls") or []:
             _check_text(u, "A URL")
     s = _header(source, root, options, []) + FINISH_BASH + SRA_BASH
+    s += _link_guard(options, [root], [root])  # everything goes below <dest>/[<subfolder>/]<accession>
     if method == "wget":
         s += "wb_have() { [ \"$1\" != curl ] && command -v \"$1\" >/dev/null 2>&1; }\n"
     elif method == "curl":

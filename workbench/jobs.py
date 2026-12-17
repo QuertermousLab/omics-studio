@@ -76,6 +76,16 @@ def now():
     return time.time()
 
 
+def whole_characters(data):
+    """data without a UTF-8 character cut at its end (the next read starts with it)."""
+    i = len(data) - 1
+    while i >= 0 and len(data) - i < 4 and (data[i] & 0xC0) == 0x80:
+        i -= 1
+    if i >= 0 and data[i] >= 0xC0 and len(data) - i < (2 if data[i] < 0xE0 else 3 if data[i] < 0xF0 else 4):
+        data = data[:i]
+    return data
+
+
 class Jobs:
     def __init__(self, state_dir, servers, settings, public_url=""):
         self.dir = Path(state_dir) / "jobs"
@@ -85,6 +95,7 @@ class Jobs:
         self.public_url = public_url.rstrip("/")
         self.lock = threading.RLock()
         self.passwords = {}   # job id -> SSH password (memory only)
+        self.launching = set()  # ids of the jobs whose start (_launch) is under way in this process
         self.jobs = {}
         for f in sorted(self.dir.glob("*.json")):
             try:
@@ -131,10 +142,12 @@ class Jobs:
         return remote.Target(server, job["account"] or None, password or self.passwords.get(job["id"]))
 
     def create(self, identity, kind, title, server_id, account, password, folder, body, extra_files=None,
-               secrets_env=None, setup="", email="", params=None, outputs=None, parent=None, shared=False):
+               secrets_env=None, setup="", email="", params=None, outputs=None, parent=None, shared=False, job_setup=""):
         """Record a job and start it in the background; returns the record. shared: a download into a shared folder,
         run in this service's account for someone who gave none; its job folder is then PRIVATE_RUNS/<id> (the shared
-        folders are writable by everyone, so a job folder there could be swapped for links to this account's files)."""
+        folders are writable by everyone, so a job folder there could be swapped for links to this account's files).
+        setup: all environment lines of the job (setup.sh); job_setup: the ones given with this job (kept in the record,
+        so a job continuing it, e.g. the Seurat analysis after the QC review, runs with them too)."""
         server = self.servers.get(server_id)
         jid = secrets.token_hex(6)
         folder = folder.rstrip("/")
@@ -149,7 +162,8 @@ class Jobs:
                "auth": "password" if password else "key", "folder": folder, "job_dir": job_dir,
                "state": "starting", "step": "Starting", "progress": None, "pid": None, "exit_code": None,
                "started": None, "finished": None, "email": (email or "").strip(), "notified": False,
-               "params": params or {}, "outputs": outputs or [], "parent": parent, "error": None, "shared": bool(shared)}
+               "params": params or {}, "outputs": outputs or [], "parent": parent, "error": None, "shared": bool(shared),
+               "setup": job_setup or ""}
         files = {"run.sh": (WRAPPER.replace("@ID@", jid).replace("@TITLE@", re.sub(r"[\r\n]", " ", title)[:100]).encode(), 0o755),
                  "body.sh": (body.encode(), 0o755)}
         if setup.strip():
@@ -160,6 +174,7 @@ class Jobs:
         for name, data in (extra_files or {}).items():
             files[name] = (data.encode() if isinstance(data, str) else data, 0o644)
         with self.lock:
+            self.launching.add(jid)  # before the job is listed: the poller never takes it for an interrupted start
             self.jobs[jid] = job
             if password:
                 self.passwords[jid] = password
@@ -168,6 +183,12 @@ class Jobs:
         return job
 
     def _launch(self, job, files):
+        try:
+            self._start(job, files)
+        finally:
+            self.launching.discard(job["id"])
+
+    def _start(self, job, files):
         try:
             target = self.target(job)
             target.put_files(job["job_dir"], files)
@@ -293,14 +314,26 @@ class Jobs:
             self.notify(job)
             self.passwords.pop(job["id"], None)
 
+    def recover_start(self, job):
+        """A job still "starting" with no start under way in this process: this service was restarted while starting
+        it. Whether its script runs is not known here, so it is followed as a running job: the next poll finds it
+        running, finished, or never started (no process: failed), and asks for the password when it needs one."""
+        self.update(job, state="running", step="Checking whether it started (Omics Workbench restarted while starting it)")
+
+    def tick(self):
+        """One round of the poller: every running job's state from its folder."""
+        for job in list(self.jobs.values()):
+            try:
+                if job["state"] == "starting" and job["id"] not in self.launching:
+                    self.recover_start(job)
+                if job["state"] in ("running", "cancelling"):
+                    self.poll(job)
+            except Exception as error:  # noqa: BLE001 - keep following the other jobs
+                print("poll {}: {}".format(job["id"], error), flush=True)
+
     def loop(self, every=8):
         while True:
-            for job in list(self.jobs.values()):
-                if job["state"] in ("running", "cancelling"):
-                    try:
-                        self.poll(job)
-                    except Exception as error:  # noqa: BLE001 - keep following the other jobs
-                        print("poll {}: {}".format(job["id"], error), flush=True)
+            self.tick()
             time.sleep(every)
 
     def start(self):
@@ -318,25 +351,21 @@ class Jobs:
                 size = os.fstat(f.fileno()).st_size
                 start = offset if offset <= size else 0
                 f.seek(start)
-                data = f.read(LOG_CHUNK)
-            # do not split a UTF-8 character between two reads: drop a trailing incomplete sequence
-            i = len(data) - 1
-            while i >= 0 and len(data) - i < 4 and (data[i] & 0xC0) == 0x80:
-                i -= 1
-            if i >= 0 and data[i] >= 0xC0 and len(data) - i < (2 if data[i] < 0xE0 else 3 if data[i] < 0xF0 else 4):
-                data = data[:i]
+                data = whole_characters(f.read(LOG_CHUNK))
             return data.decode("utf-8", "replace"), start + len(data), size
         if job["auth"] == "password" and job["id"] not in self.passwords:
             raise PermissionError("Give the password of {} to read this job's log".format(job["account"] or "the account"))
+        # the bytes in base64: the next offset counts the bytes read (text with invalid UTF-8 has another length)
         code, out, err = self.target(job).run(
             "f={}/log; s=$(stat -c %s \"$f\" 2>/dev/null || echo 0); o={}; [ $o -gt $s ] && o=0; echo $s $o; "
-            "tail -c +$((o + 1)) \"$f\" 2>/dev/null | head -c {}".format(shlex.quote(job["job_dir"]), offset, LOG_CHUNK), timeout=30)
+            "tail -c +$((o + 1)) \"$f\" 2>/dev/null | head -c {} | base64 -w0".format(shlex.quote(job["job_dir"]), offset, LOG_CHUNK), timeout=30)
         head, _, rest = out.partition("\n")
         try:
             size, start = (int(x) for x in head.split())
+            data = whole_characters(base64.b64decode(rest.strip()))
         except ValueError:
             return "", offset, offset
-        return rest, start + len(rest.encode("utf-8")), size
+        return data.decode("utf-8", "replace"), start + len(data), size
 
     def cancel(self, job, password=None):
         if job["state"] not in ACTIVE:

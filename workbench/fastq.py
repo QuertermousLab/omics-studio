@@ -25,6 +25,12 @@ def safe_name(text, fallback="sample"):
     return name[:80] or fallback
 
 
+def run_name(text, fallback="sample"):
+    """A name Cell Ranger (cellranger.sh --id) accepts: letters, digits, _ and - (no dots), at most 64 characters."""
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(text)).strip("_-")[:64].strip("_-")
+    return name or fallback
+
+
 def scan(target, folder, depth=4, limit=20000):
     """[{path, size}] of the FASTQ files under folder, as the target server sees them."""
     command = ("d={0}; [ -d \"$d\" ] || {{ echo 'NOFOLDER'; exit 0; }}; [ -r \"$d\" ] && [ -x \"$d\" ] || {{ echo 'NOACCESS'; exit 0; }}; "
@@ -179,7 +185,7 @@ def group_10x(files):
         # ATAC libraries have R3 (or I2 + R1/R2/R3); GEX R1/R2; the name or the folder often says
         kind = "atac" if re.search(r"atac|arc_a|chromatin", text) or "R3" in g["reads"] else "gex"
         out.append({"id": "x{}".format(i + 1), "key": g["key"], "prefix": ",".join(prefixes),
-                    "name": safe_name(g["key"] + ("_merged" if g["merged"] else "")), "dirs": dirs, "parts": g["parts"],
+                    "name": run_name(g["key"] + ("_merged" if g["merged"] else "")), "dirs": dirs, "parts": g["parts"],
                     "reads": sorted(g["reads"]), "size": g["size"], "files": g["files"], "kind": kind,
                     "merged": g["merged"], "runs": len(g["parts"])})
     return out
@@ -206,5 +212,5 @@ def pair_multiome(samples):
         if match:
             used.add(match["id"])
         named.add(k)
-        pairs.append({"gex": g["id"], "atac": match["id"] if match else "", "name": safe_name(base(g))})
+        pairs.append({"gex": g["id"], "atac": match["id"] if match else "", "name": run_name(base(g))})
     return pairs
