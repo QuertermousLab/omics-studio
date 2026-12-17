@@ -24,7 +24,7 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import logs as logs_module
 import rsa
@@ -48,11 +48,19 @@ def home_workspace_id(home):
 
 
 def safe_next(value):
-    """Only paths on this site (never another host) are followed after signing in."""
-    value = (value or "").strip()
-    if not value.startswith("/") or value.startswith("//") or "\\" in value or value.startswith("/auth/"):
+    """Only paths on this site (never another host) are followed after signing in: a single leading "/", no
+    backslash and no control characters (browsers drop tabs and newlines from addresses, so "/\t/host" would
+    become "//host")."""
+    value = value.strip() if isinstance(value, str) else ""
+    if (not value.startswith("/") or value.startswith("//") or "\\" in value or value.startswith("/auth/")
+            or any(ord(c) < 0x20 or ord(c) == 0x7f for c in value)):
         return "/"
     return value
+
+
+def header_safe(location):
+    """A Location value of ASCII only: other characters percent-encoded as UTF-8 (headers are sent as Latin-1)."""
+    return "".join(c if ord(c) < 0x80 else quote(c, safe="", errors="replace") for c in location)
 
 
 def parse_date(value):
@@ -74,7 +82,22 @@ class AuthHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print("{} - {}".format(self.address_string(), fmt % args))
 
+    def parse_request(self):
+        # A request body this server has not read must never be taken for the next request on the connection
+        # (request smuggling): until read_json has read it, the answer closes the connection.
+        self.body_unread = False
+        if not super().parse_request():
+            return False
+        lengths = self.headers.get_all("Content-Length") or []
+        self.body_unread = (bool(self.headers.get("Transfer-Encoding")) or len(lengths) > 1
+                            or any(value.strip() != "0" for value in lengths))
+        return True
+
     def end_headers(self):
+        if getattr(self, "body_unread", False):
+            if not self.close_connection:
+                self.send_header("Connection", "close")
+            self.close_connection = True
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -121,7 +144,7 @@ class AuthHandler(BaseHTTPRequestHandler):
 
     def send_redirect(self, location, headers=None):
         self.send_response(302)
-        self.send_header("Location", location)
+        self.send_header("Location", header_safe(location))
         self.send_header("Content-Length", "0")
         for name, value in (headers or {}).items():
             for item in value if isinstance(value, list) else [value]:
@@ -132,7 +155,10 @@ class AuthHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > maximum:
             raise ValueError("Send a JSON object")
-        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        data = self.rfile.read(length)
+        if not self.headers.get("Transfer-Encoding") and len(self.headers.get_all("Content-Length") or []) == 1:
+            self.body_unread = False  # read in full: the connection may stay open
+        payload = json.loads(data.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("Send a JSON object")
         return payload
@@ -219,7 +245,9 @@ class AuthHandler(BaseHTTPRequestHandler):
             secret = json.loads(plain.decode("utf-8"))
         except (ValueError, TypeError):
             raise ValueError("The sign-in form is out of date: reload the page")
-        if not self.server.use_nonce(secret.get("nonce", "")):
+        if not isinstance(secret, dict) or not isinstance(secret.get("nonce"), str):
+            raise ValueError("The sign-in form is out of date: reload the page")
+        if not self.server.use_nonce(secret["nonce"]):
             raise ValueError("The sign-in form is out of date: reload the page")
         mode = "password" if payload.get("mode") == "password" else "account"
         remember = bool(payload.get("remember"))

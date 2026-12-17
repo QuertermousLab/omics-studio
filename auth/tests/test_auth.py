@@ -2,6 +2,7 @@ import base64
 import http.client
 import json
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -40,6 +41,21 @@ class RSATests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(KEY.decrypt(base64.b64decode(result.stdout)).decode("utf-8"), message)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_the_pages_next_follows_the_servers_rule(self):
+        cases = ["/genome-canvas/?locus=chr1", "/\u00fc/", "//evil.example", "/\t/evil.example", "/\\evil.example",
+                 "/x\r\nSet-Cookie: a=b", "/x\u007f", "https://evil.example", "/auth/login", " /great/ ", ""]
+        script = ("import('{}').then(({{ safeNext }}) => process.stdout.write(JSON.stringify(JSON.parse(process.argv[1])"
+                  ".map(safeNext))))".format((APP / "web" / "login.mjs").as_uri()))
+        shim = ("globalThis.document = {querySelector: () => ({addEventListener() {}, hidden: false, focus() {}, value: '', "
+                "setAttribute() {}, required: false}), querySelectorAll: () => []}; globalThis.localStorage = {getItem: () => null};"
+                "globalThis.location = {search: ''};")
+        result = subprocess.run(["node", "--input-type=module", "-e", shim + script, json.dumps(cases)],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [server.safe_next(c) for c in cases])
+        self.assertEqual(json.loads(result.stdout)[:4], ["/genome-canvas/?locus=chr1", "/\u00fc/", "/", "/"])
 
 
 class StoreTests(unittest.TestCase):
@@ -240,6 +256,64 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((status, response.getheader("Location")), (302, "/auth/login?next=%2Fadmin%2F"))
         self.assertEqual(server.safe_next("/auth/login"), "/")
         self.assertEqual(server.safe_next("https://evil.example"), "/")
+        # browsers drop tabs and newlines from an address: "/\t/evil.example" would lead to //evil.example
+        for value in ("/\t/evil.example", "/\n/evil.example", "/x\r\nSet-Cookie: a=b", "/x\x00", "/x\x7f",
+                      "/\\evil.example", "//evil.example", None, 5, ["/x"]):
+            self.assertEqual(server.safe_next(value), "/", repr(value))
+        self.assertEqual(server.safe_next("/great/?q=a b"), "/great/?q=a b")
+        self.assertEqual(server.safe_next("/\u00fc/"), "/\u00fc/")
+
+    def test_next_after_signing_in_stays_on_this_site(self):
+        status, _, payload, _ = self.sign_in("alice", "a-secret", next_path="/\t/evil.example")
+        self.assertEqual((status, payload["next"]), (200, "/"))
+        _, cookie, payload, _ = self.sign_in("alice", "a-secret", next_path=5)
+        self.assertEqual(payload["next"], "/")
+        jar = {"Cookie": cookie.split(";")[0]}
+        for query, location in (("/%09/evil.example", "/"), ("/x%0d%0aSet-Cookie:%20a=b", "/"),
+                                ("%2Fspatial%2F%C3%BC", "/spatial/%C3%BC"), ("%2Fgreat%2F", "/great/")):
+            status, _, _, response = self.request("GET", "/auth/login?next=" + query, headers=jar)
+            self.assertEqual((status, response.getheader("Location")), (302, location), query)
+            self.assertIsNone(response.getheader("Set-Cookie"))
+
+    def test_malformed_sign_in_forms(self):
+        for secret in ([1, 2], "text", {"u": "alice", "p": "a-secret", "nonce": ["x"]}):
+            cipher = base64.b64encode(KEY.encrypt(json.dumps(secret).encode())).decode()
+            status, _, payload, _ = self.request("POST", "/auth/api/login", {"cipher": cipher})
+            self.assertEqual(status, 400, secret)
+            self.assertIn("out of date", payload["error"])
+
+    def raw(self, data):
+        """Every byte the server sends back on one connection, until it closes it (or 5 s of silence)."""
+        connection = socket.create_connection(("127.0.0.1", self.httpd.server_address[1]), timeout=5)
+        connection.sendall(data)
+        reply, closed = b"", False
+        try:
+            while True:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    closed = True
+                    break
+                reply += chunk
+        except socket.timeout:
+            pass
+        connection.close()
+        return reply, closed
+
+    def test_unread_bodies_are_never_a_second_request(self):
+        hidden = b"GET /auth/api/me HTTP/1.1\r\nHost: x\r\n\r\n"
+        for head in (b"GET /auth/api/health HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(hidden),
+                     b"POST /admin/api/settings HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(hidden),
+                     b"POST /auth/api/login HTTP/1.1\r\nHost: x\r\nContent-Length: 999999\r\n\r\n",
+                     b"POST /auth/api/login HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"):
+            reply, closed = self.raw(head + hidden)
+            self.assertTrue(closed, head)
+            self.assertEqual(reply.count(b"HTTP/1.1 "), 1, reply)
+            self.assertIn(b"Connection: close", reply)
+        # a body that was read keeps the connection open for the next request
+        body = b'{"cipher": ""}'
+        reply, closed = self.raw(b"POST /auth/api/login HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s%s"
+                                 % (len(body), body, hidden))
+        self.assertEqual(reply.count(b"HTTP/1.1 "), 2, reply)
 
 
 class VerifyTests(unittest.TestCase):

@@ -64,7 +64,7 @@ class Logs:
             jobs = json.loads((self.hub_state / "jobs.json").read_text()).get("jobs", [])
         except (OSError, ValueError):
             jobs = []
-        active = {j.get("id") for j in jobs if j.get("state") in ACTIVE}
+        active = {j.get("id") for j in jobs if j.get("status") in ACTIVE}  # the hub's records say "status"
         return [p for p in sorted((self.hub_state / "jobs").glob("*.log")) if p.stem not in active]
 
     def finished_runs(self):

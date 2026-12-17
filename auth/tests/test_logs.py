@@ -25,8 +25,10 @@ class LogsTests(unittest.TestCase):
         (repo / "gateway" / "logs" / "access.log").write_text(old * 3 + new * 2)
         (repo / "gateway" / "logs" / "error.log").write_text("apache\n")
         (repo / "state" / "jobs").mkdir(parents=True)
-        (repo / "state" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "run1", "state": "running"}, {"id": "done1", "state": "done"}]}))
-        for jid in ("run1", "done1", "gone1"):
+        (repo / "state" / "jobs.json").write_text(json.dumps({"jobs": [  # the hub's record shape (hub/server.py)
+            {"id": "run1", "status": "running", "created": 1}, {"id": "queue1", "status": "queued", "created": 2},
+            {"id": "done1", "status": "done", "created": 3}]}))
+        for jid in ("run1", "queue1", "done1", "gone1"):
             (repo / "state" / "jobs" / (jid + ".log")).write_text("log of " + jid)
         (repo / "state" / "workbench" / "jobs").mkdir(parents=True)
         for jid, state in (("aaaaaaaaaaaa", "running"), ("bbbbbbbbbbbb", "done")):
@@ -49,7 +51,7 @@ class LogsTests(unittest.TestCase):
         self.assertGreater(items["access"]["size"], 0)
         self.assertLess(items["access"]["oldest"], time.time() - 29 * 86400)
         self.assertEqual(items["signin"]["entries"], 1)
-        self.assertEqual(items["conversions"]["entries"], 2)  # not the running one
+        self.assertEqual(items["conversions"]["entries"], 2)  # not the running or queued one
         self.assertEqual(items["downloads"]["entries"], 1)
         self.assertEqual(items["journal"]["actions"], [])  # root's: only the command is shown
 
@@ -72,7 +74,7 @@ class LogsTests(unittest.TestCase):
         self.assertEqual(self.logs.clean("signin", "keep30")["removed"], 0)
         self.assertEqual(self.logs.clean("signin", "clear")["removed"], 1)
         self.assertEqual(self.logs.clean("conversions", "clear")["removed"], 2)
-        self.assertEqual(sorted(p.name for p in (self.repo / "state" / "jobs").iterdir()), ["run1.log"])
+        self.assertEqual(sorted(p.name for p in (self.repo / "state" / "jobs").iterdir()), ["queue1.log", "run1.log"])
         self.assertEqual(self.logs.clean("downloads", "clear")["removed"], 1)
         self.assertEqual([p.name for p in (self.repo / "state" / "workbench" / "runs").iterdir()], ["aaaaaaaaaaaa"])
         with self.assertRaises(KeyError):

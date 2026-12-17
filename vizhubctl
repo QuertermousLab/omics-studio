@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Manage the Omics Studio services (systemd user units). Settings: deploy/site.env (./vizhubctl configure).
 set -uo pipefail
+# The checkout stays writable by its owner only (AGENTS.md): what build and configure write is never group-writable,
+# whatever the caller's umask
+umask 022
 
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 units=(vizhub-hub.service genome-canvas.service vizhub-great.service vizhub-auth.service vizhub-workbench.service vizhub-alphagenome.service vizhub-gateway.service)
@@ -111,8 +114,12 @@ cmd="${1:-status}"
 case "$cmd" in
   configure) shift; python3 "$dir/deploy/configure.py" "$@" ;;
   status) status ;;
-  start|stop|restart) systemctl --user "$cmd" $(unit_for "${2:-}"); sleep 2; status ;;
-  logs) journalctl --user -f -u "$(unit_for "${2:-hub}")" ;;
+  start|stop|restart)
+    # unit_for runs in a subshell: its exit status has to be checked here (an unknown name stops the script)
+    targets="$(unit_for "${2:-}")" || exit 2
+    # shellcheck disable=SC2086
+    systemctl --user "$cmd" $targets; sleep 2; status ;;
+  logs) target="$(unit_for "${2:-hub}")" || exit 2; journalctl --user -f -u "$target" ;;
   access) tail -F "$dir/gateway/logs/access.log" "$dir/gateway/logs/error.log" ;;
   install) install_units ;;
   build) cd "$dir/hub/web" && npm install --no-audit --no-fund && npm run build ;;

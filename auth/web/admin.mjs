@@ -8,6 +8,11 @@ const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const when = (seconds) => (seconds ? new Date(seconds * 1000).toLocaleString() : "–");
 const day = (seconds) => (seconds ? new Date(seconds * 1000).toLocaleDateString() : "never");
+// YYYY-MM-DD in local time (the server stores an expiry as 23:59:59 local time of that day; toISOString is UTC)
+const isoDay = (seconds) => {
+  const d = new Date(seconds * 1000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
 const number = (value, digits = 3) => (value === null || value === undefined ? "" : Number.isInteger(value) ? value.toLocaleString("en-US")
   : Number(value.toPrecision(digits)).toLocaleString("en-US"));
 
@@ -53,7 +58,7 @@ async function loadSignin() {
 function renderPasswords(passwords) {
   $("#ad-passwords").innerHTML = `<thead><tr><th>Name</th><th>State</th><th>Valid until</th><th>Created</th><th>Last used</th><th class="num">Uses</th><th class="num">Signed in</th><th>Note</th><th></th></tr></thead><tbody>
     ${passwords.map((p) => `<tr data-id="${p.id}"><td><b>${esc(p.label)}</b></td><td><span class="ad-state ${p.state}">${p.state}</span></td>
-      <td><input type="date" data-expires value="${p.expires ? new Date(p.expires * 1000).toISOString().slice(0, 10) : ""}" title="Change the expiry (empty: never)"></td>
+      <td><input type="date" data-expires value="${p.expires ? isoDay(p.expires) : ""}" title="Change the expiry (empty: never)"></td>
       <td>${day(p.created)}</td><td>${when(p.last_used)}</td><td class="num">${p.uses}</td><td class="num">${p.sessions}</td><td>${esc(p.note)}</td>
       <td><button class="quiet-button small" data-toggle>${p.disabled ? "Enable" : "Disable"}</button><button class="quiet-button small ad-danger" data-delete>Delete</button></td></tr>`).join("")
       || '<tr><td colspan="9" class="ad-muted">No access passwords yet.</td></tr>'}</tbody>`;

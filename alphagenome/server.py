@@ -163,6 +163,7 @@ class Controller:
         self.lock = threading.Lock()
         self.remote_state = None   # last status of remote.sh
         self.checked = 0.0
+        self.asked = 0.0           # when the status in remote_state was asked for
         self.error = ""
         self.action = None         # "starting" / "stopping" while a request is on its way
         self.watched = 0.0         # someone has the control page open: check more often
@@ -199,11 +200,12 @@ class Controller:
 
     # ---- the GPU server
     def refresh(self):
+        asked = time.time()
         code, out, err = self.remote.run("status", timeout=30)
         with self.lock:
             self.checked = time.time()
             if code == 0 and isinstance(out, dict):
-                self.remote_state, self.error = out, ""
+                self.remote_state, self.error, self.asked = out, "", asked
             else:
                 self.remote_state = None
                 if "Permission denied" in (err or ""):
@@ -327,6 +329,16 @@ class Controller:
             self.remote.open_tunnel()
         elif self.remote_state is not None and not self.action:
             self.remote.close_tunnel()
+        with self.lock:
+            # stopped outside the page (by hand on the GPU server, a reboot): forget the page's start, so that a later
+            # start by hand is never stopped for being idle. Only a status asked for after the page's start counts
+            # (remote.sh reports "starting" from the moment its start returns).
+            if (self.memory.get("startedBy") and not self.action and self.phase() == "stopped"
+                    and self.asked > (self.memory.get("startedAt") or 0)):
+                log("stopped outside the page: forgetting the start by", self.memory["startedBy"])
+                for k in ("startedBy", "startedAt", "lastUsed"):
+                    self.memory.pop(k, None)
+                self.save()
         # idle stop: only what was started from the page, and only when nothing else uses the model
         with self.lock:
             last = self.memory.get("lastUsed") or self.memory.get("startedAt") or 0
@@ -350,6 +362,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         pass  # the gateway's access log has every request
+
+    def parse_request(self):
+        # A request body this server has not read must never be taken for the next request on the connection
+        # (request smuggling): until it is read (body_read), the answer closes the connection.
+        self.body_unread = False
+        if not super().parse_request():
+            return False
+        lengths = self.headers.get_all("Content-Length") or []
+        self.body_unread = (bool(self.headers.get("Transfer-Encoding")) or len(lengths) > 1
+                            or any(value.strip() != "0" for value in lengths))
+        return True
+
+    def body_length(self):
+        """The declared body length; ValueError when it is not a plain number of bytes."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length < 0:
+            raise ValueError("negative Content-Length")
+        return length
+
+    def body_read(self):
+        if not self.headers.get("Transfer-Encoding") and len(self.headers.get_all("Content-Length") or []) <= 1:
+            self.body_unread = False  # read in full: the connection may stay open
+
+    def end_headers(self):
+        if getattr(self, "body_unread", False):
+            if not self.close_connection:
+                self.send_header("Connection", "close")
+            self.close_connection = True
+        super().end_headers()
 
     def send_bytes(self, data, status=200, ctype="application/json", headers=None):
         self.send_response(status)
@@ -434,9 +475,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "POST":
             return self.send_json({"error": "Not found"}, 404)
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0) or 0) or b"{}")
+            length = self.body_length()
+        except ValueError:
+            return self.send_json({"error": "Bad Content-Length"}, 400)
+        if length > 64 * 1024:
+            return self.send_json({"error": "Request too large"}, 413)
+        data = self.rfile.read(length) if length else b""
+        self.body_read()
+        try:
+            body = json.loads(data or b"{}")
         except ValueError:
             body = {}
+        if not isinstance(body, dict):
+            return self.send_json({"error": "Send a JSON object"}, 400)
         if route == "start":
             try:
                 result = ctl.start(self.identity)
@@ -457,8 +508,12 @@ class Handler(BaseHTTPRequestHandler):
     def proxy(self):
         """Forward to the AlphaGenome proxy through the tunnel (the path stays: the Atlas has basePath /alphagenome)."""
         port = self.server.controller.remote.local_port
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = self.body_length()
+        except ValueError:
+            return self.send_json({"error": "Bad Content-Length"}, 400)
         body = self.rfile.read(length) if length else None
+        self.body_read()
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=900)
         try:
             conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)

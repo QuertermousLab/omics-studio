@@ -43,6 +43,15 @@ export function encrypt(text, key) {
   return btoa(binary);
 }
 
+/** Where to go after signing in: only a path on this site, as the server's safe_next (a single leading "/", no
+ * backslash, no control characters: browsers drop tabs and newlines, so "/\t/host" would become "//host"). */
+export function safeNext(value) {
+  const path = typeof value === "string" ? value.trim() : "";
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.startsWith("/auth/")
+    || /[\u0000-\u001f\u007f]/.test(path)) return "/";
+  return path;
+}
+
 function setMode(next) {
   mode = next;
   for (const tab of document.querySelectorAll("[data-mode]")) tab.setAttribute("aria-selected", String(tab.dataset.mode === mode));
@@ -71,7 +80,7 @@ async function submit(event) {
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || `Sign-in failed (${response.status})`);
-    location.replace(payload.next || "/");
+    location.replace(safeNext(payload.next));
   } catch (failure) {
     error.textContent = failure.message;
     error.hidden = false;
