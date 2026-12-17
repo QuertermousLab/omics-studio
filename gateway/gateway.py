@@ -15,6 +15,7 @@ streamed both ways, so large downloads and uploads do not sit in memory.
 
 import argparse
 import http.client
+import io
 import os
 import re
 import select
@@ -31,6 +32,39 @@ QUIET_AGENTS = {"LabDashboard"}
 SLASHLESS = re.compile(r"^/(hub|spatial|single-cell|crispr|genome-canvas|great|admin|workbench|alphagenome)$")
 CHUNK = 256 * 1024
 TIMEOUT = 600  # ProxyTimeout 600
+# how long a connection may wait for its next request and take to send that request's headers (Apache: KeepAliveTimeout
+# 5); while a body or a response is under way, the client's socket has TIMEOUT instead
+KEEPALIVE_TIMEOUT = 15
+
+
+class BadRequest(Exception):
+    """A request whose body cannot be read unambiguously: answered 400 and the connection closed."""
+
+
+class ClientGone(Exception):
+    """The client stopped sending its request body (closed, reset or silent for TIMEOUT)."""
+
+
+class Replay(io.RawIOBase):
+    """Bytes already received from a socket followed by the rest of its stream; as http.client.HTTPResponse's socket
+    (makefile) it reads a response whose head has been read by hand."""
+
+    def __init__(self, data, sock):
+        self.data, self.sock = data, sock
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.data:
+            n = min(len(buffer), len(self.data))
+            buffer[:n] = self.data[:n]
+            self.data = self.data[n:]
+            return n
+        return self.sock.recv_into(buffer)
+
+    def makefile(self, *args, **kwargs):
+        return io.BufferedReader(self)
 
 
 class Gateway(BaseHTTPRequestHandler):
@@ -38,43 +72,52 @@ class Gateway(BaseHTTPRequestHandler):
     server_version = "OmicsStudioGateway/1.0"
 
     def route(self):
-        """(port, upstream path, extra headers) or None (404)."""
+        """(port, upstream path, extra headers, JupyterLab?) or None (404)."""
         path = self.path.split("?", 1)[0]
         ports = self.server.ports
         if path == "/" or path.startswith(("/hub/", "/spatial/", "/single-cell/", "/crispr/")):
-            return ports["hub"], self.path, {}
+            return ports["hub"], self.path, {}, False
         if path.startswith("/genome-canvas/"):
-            return ports["canvas"], self.path[len("/genome-canvas"):] or "/", {"X-Forwarded-Prefix": "/genome-canvas"}
+            return ports["canvas"], self.path[len("/genome-canvas"):] or "/", {"X-Forwarded-Prefix": "/genome-canvas"}, False
         if path.startswith(("/auth/", "/admin/")):
-            return ports["auth"], self.path, {}
+            return ports["auth"], self.path, {}, False
         if path.startswith("/great/"):
-            return ports["great"], self.path, {}
+            return ports["great"], self.path, {}, False
         if path.startswith("/workbench/"):
-            return ports["workbench"], self.path, {}
+            return ports["workbench"], self.path, {}, False
         if path.startswith("/alphagenome/") and ports.get("alphagenome"):
-            return ports["alphagenome"], self.path, {}
+            return ports["alphagenome"], self.path, {}, False
         if ports.get("jupyter"):
-            return ports["jupyter"], self.path, {}
+            return ports["jupyter"], self.path, {}, True
         return None
 
     def client_ip(self):
         return self.client_address[0]
 
+    def handle_one_request(self):
+        # the next request (its line and headers) must arrive within KEEPALIVE_TIMEOUT: idle and dead connections are
+        # closed instead of holding a thread and a file descriptor for ever
+        self.connection.settimeout(KEEPALIVE_TIMEOUT)
+        super().handle_one_request()
+
     def handle_one(self):
+        # bodies, responses and WebSocket traffic: no socket operation on the client may stall longer than TIMEOUT
+        self.connection.settimeout(TIMEOUT)
         path = self.path.split("?", 1)[0]
         if SLASHLESS.match(path):
             return self.redirect(path + "/" + (self.path[len(path):] or ""))
         if path in ("/auth", "/auth/"):
-            return self.redirect("/auth/login")
+            return self.redirect("/auth/login" + self.path[len(path):])  # the query stays (mod_rewrite keeps it)
         target = self.route()
         if target is None:
             return self.simple(404, "Not found")
-        port, upstream_path, extra = target
+        port, upstream_path, extra, jupyter = target
         headers = []
         forwarded = None
         for k, v in self.headers.items():
             lk = k.lower()
-            if lk in HOP or lk in ("x-remote-user", "x-forwarded-prefix", "content-length"):
+            if lk in HOP or lk in ("x-remote-user", "x-forwarded-prefix", "x-forwarded-host", "x-forwarded-server",
+                                   "content-length"):
                 continue
             if lk == "x-forwarded-for":
                 forwarded = v
@@ -85,63 +128,124 @@ class Gateway(BaseHTTPRequestHandler):
         headers.append(("X-Forwarded-Server", self.server.server_name_))
         for k, v in extra.items():
             headers.append((k, v))
-        if (self.headers.get("Upgrade") or "").lower() == "websocket":
+        # WebSocket upgrades go to JupyterLab only (as apache.conf.in) and only as a plain GET handshake; anywhere else
+        # Upgrade is dropped (a hop-by-hop header) and the request is proxied like any other
+        if (jupyter and self.command == "GET" and (self.headers.get("Upgrade") or "").lower() == "websocket"
+                and "Content-Length" not in self.headers and "Transfer-Encoding" not in self.headers):
             return self.tunnel(port, upstream_path, headers)
         self.proxy(port, upstream_path, headers)
 
     # ---------------------------------------------------------------- plain HTTP
 
+    def read_client(self, size=None):
+        """size bytes of the request body, or one line (size None); ClientGone if the client closes or stalls."""
+        try:
+            data = self.rfile.readline(65537) if size is None else self.rfile.read(size)
+        except OSError:
+            raise ClientGone()
+        if not data or (size is not None and len(data) < size):
+            raise ClientGone()
+        if size is None and not data.endswith(b"\n"):
+            raise BadRequest("line too long in the chunked body")
+        return data
+
     def request_body(self):
-        """A generator of the request body (Content-Length or chunked), or None."""
-        length = self.headers.get("Content-Length")
-        if length is not None:
-            remaining = int(length)
+        """(a generator of the request body, its length; None if chunked), or (None, 0) without a body. BadRequest
+        if the body's length is ambiguous or invalid: the backend and the gateway must never disagree on where it ends."""
+        lengths = self.headers.get_all("Content-Length") or []
+        codings = self.headers.get_all("Transfer-Encoding") or []
+        if codings:
+            if lengths:
+                raise BadRequest("both Content-Length and Transfer-Encoding")
+            if [c.strip().lower() for c in ",".join(codings).split(",")] != ["chunked"]:
+                raise BadRequest("unsupported Transfer-Encoding")
+            def chunked():
+                while True:
+                    size = self.read_client().split(b";")[0].strip()
+                    if not re.fullmatch(rb"[0-9A-Fa-f]{1,15}", size):
+                        raise BadRequest("invalid chunk size")
+                    remaining = int(size, 16)
+                    if remaining == 0:
+                        while self.read_client() not in (b"\r\n", b"\n"):
+                            pass  # trailers (dropped)
+                        return
+                    while remaining > 0:
+                        data = self.read_client(min(CHUNK, remaining))
+                        remaining -= len(data)
+                        yield data
+                    if self.read_client() not in (b"\r\n", b"\n"):
+                        raise BadRequest("invalid chunk")
+            return chunked(), None
+        if lengths:
+            values = {v.strip() for v in lengths}
+            value = values.pop()
+            if values or not re.fullmatch(r"[0-9]{1,18}", value):
+                raise BadRequest("invalid Content-Length")
+            total = remaining = int(value)
             def fixed():
                 nonlocal remaining
                 while remaining > 0:
-                    data = self.rfile.read(min(CHUNK, remaining))
-                    if not data:
-                        break
+                    data = self.read_client(min(CHUNK, remaining))
                     remaining -= len(data)
                     yield data
-            return fixed(), int(length)
-        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
-            def chunked():
-                while True:
-                    size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
-                    if size == 0:
-                        while self.rfile.readline() not in (b"\r\n", b"\n", b""):
-                            pass
-                        return
-                    yield self.rfile.read(size)
-                    self.rfile.readline()
-            return chunked(), None
+            return fixed(), total
         return None, 0
 
     def proxy(self, port, path, headers):
-        body, length = self.request_body()
+        try:
+            body, length = self.request_body()
+        except BadRequest as error:
+            self.close_connection = True  # where its body ends, and the next request starts, is unknown
+            return self.simple(400, "Bad request: {}".format(error))
+        complete = body is None  # the whole request body has been read from the client
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)
         try:
-            conn.putrequest(self.command, path, skip_host=True, skip_accept_encoding=True)
-            for k, v in headers:
-                conn.putheader(k, v)
-            if body is not None and length is None:
-                conn.putheader("Transfer-Encoding", "chunked")
-            elif length:
-                conn.putheader("Content-Length", str(length))
-            conn.endheaders()
+            try:
+                conn.putrequest(self.command, path, skip_host=True, skip_accept_encoding=True)
+                for k, v in headers:
+                    conn.putheader(k, v)
+                # one backend connection per request, closed after it: whatever a backend leaves unread of a body is
+                # never taken for another request (one without X-Forwarded-For would pass for an internal call)
+                conn.putheader("Connection", "close")
+                if body is not None and length is None:
+                    conn.putheader("Transfer-Encoding", "chunked")
+                elif length:
+                    conn.putheader("Content-Length", str(length))
+            except (http.client.HTTPException, ValueError) as error:
+                return self.simple(400, "Bad request: {}".format(error))
+            try:
+                conn.endheaders()
+            except OSError as error:
+                return self.simple(502, "The service behind {} is not answering ({})".format(path.split("?")[0], error))
             if body is not None:
-                for piece in body:
-                    if length is None:
-                        conn.send(b"%x\r\n%s\r\n" % (len(piece), piece))
+                try:
+                    for piece in body:
+                        try:
+                            conn.send(b"%x\r\n%s\r\n" % (len(piece), piece) if length is None else piece)
+                        except OSError:
+                            break  # the backend stopped reading (it may have answered already: a 413, a 401)
                     else:
-                        conn.send(piece)
-                if length is None:
-                    conn.send(b"0\r\n\r\n")
-            res = conn.getresponse()
-        except OSError as error:
+                        complete = True
+                        if length is None:
+                            conn.send(b"0\r\n\r\n")
+                except BadRequest as error:
+                    return self.simple(400, "Bad request: {}".format(error))
+                except ClientGone:
+                    return
+                except OSError:
+                    pass  # the end of a chunked body could not be sent: the backend's answer is read below
+            try:
+                res = conn.getresponse()
+            except (OSError, http.client.HTTPException) as error:
+                return self.simple(502, "The service behind {} is not answering ({})".format(path.split("?")[0], error))
+            self.relay(res)
+        finally:
             conn.close()
-            return self.simple(502, "The service behind {} is not answering ({})".format(path.split("?")[0], error))
+            if not complete:
+                self.close_connection = True  # the rest of the body would be read as the next request
+
+    def relay(self, res):
+        """Send the backend's response res to the client, its body streamed."""
         try:
             self.send_response_only(res.status, res.reason)
             self.send_header("Date", self.date_time_string())
@@ -159,36 +263,62 @@ class Gateway(BaseHTTPRequestHandler):
             self.log_request(res.status, known or "-")
             if no_body:
                 return
+            sent = 0
             while True:
                 data = res.read1(CHUNK) if hasattr(res, "read1") else res.read(CHUNK)
                 if not data:
                     break
+                sent += len(data)
                 if known is None:
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                 else:
                     self.wfile.write(data)
             if known is None:
                 self.wfile.write(b"0\r\n\r\n")
-        except (BrokenPipeError, ConnectionResetError, socket.timeout):
-            self.close_connection = True
-        finally:
-            conn.close()
+            elif str(sent) != known.strip():
+                self.close_connection = True  # the backend ended early: the client must not wait for the rest
+        except (OSError, http.client.HTTPException):
+            self.close_connection = True  # the response has started: closing is the only way to tell the client
 
     # ---------------------------------------------------------------- WebSocket (JupyterLab kernels and terminals)
 
     def tunnel(self, port, path, headers):
+        """A WebSocket handshake to JupyterLab: bytes are relayed both ways only once JupyterLab has answered 101;
+        any other answer is relayed as one response and both connections closed."""
+        self.close_connection = True
         try:
             upstream = socket.create_connection(("127.0.0.1", port), timeout=30)
         except OSError as error:
             return self.simple(502, "The service is not answering ({})".format(error))
-        lines = ["{} {} HTTP/1.1".format(self.command, path)] + ["{}: {}".format(k, v) for k, v in headers]
-        lines += ["Connection: Upgrade", "Upgrade: websocket", "", ""]
-        upstream.sendall("\r\n".join(lines).encode("latin-1"))
-        upstream.settimeout(None)
-        client = self.connection
-        self.log_request(101, "-")
-        sockets = [client, upstream]
         try:
+            lines = ["{} {} HTTP/1.1".format(self.command, path)] + ["{}: {}".format(k, v) for k, v in headers]
+            lines += ["Connection: Upgrade", "Upgrade: websocket", "", ""]
+            try:
+                upstream.sendall("\r\n".join(lines).encode("latin-1"))
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    if len(head) > 65536:
+                        raise OSError("response head too long")
+                    data = upstream.recv(CHUNK)
+                    if not data:
+                        raise OSError("connection closed")
+                    head += data
+            except OSError as error:
+                return self.simple(502, "The service is not answering ({})".format(error))
+            status = head.split(b"\r\n", 1)[0].split(None, 2)
+            if len(status) < 2 or status[1] != b"101":
+                upstream.settimeout(TIMEOUT)
+                res = http.client.HTTPResponse(Replay(head, upstream), method=self.command)
+                try:
+                    res.begin()
+                except (OSError, http.client.HTTPException) as error:
+                    return self.simple(502, "The service is not answering ({})".format(error))
+                return self.relay(res)
+            upstream.settimeout(None)
+            client = self.connection
+            client.sendall(head)  # the 101 and whatever JupyterLab sent right after it
+            self.log_request(101, "-")
+            sockets = [client, upstream]
             while True:
                 readable, _, broken = select.select(sockets, [], sockets, 3600)
                 if broken or not readable:
@@ -202,7 +332,6 @@ class Gateway(BaseHTTPRequestHandler):
             pass
         finally:
             upstream.close()
-            self.close_connection = True
 
     # ---------------------------------------------------------------- small answers and logging
 
@@ -225,12 +354,13 @@ class Gateway(BaseHTTPRequestHandler):
         log = self.server.log
         if log is None:
             return
-        agent = self.headers.get("User-Agent", "") if self.headers else ""
+        headers = getattr(self, "headers", None)  # not there yet when the request line itself is malformed
+        agent = headers.get("User-Agent", "") if headers else ""
         if agent in QUIET_AGENTS:
             return  # monitors that ask every few seconds (as apache.conf.in: SetEnvIf ... quiet)
         line = '{} - - [{}] "{}" {} {} "{}" "{}"\n'.format(
-            self.client_ip(), time.strftime("%d/%b/%Y:%H:%M:%S %z"), self.requestline, code, size,
-            self.headers.get("Referer", "-") if self.headers else "-", self.headers.get("User-Agent", "-") if self.headers else "-")
+            self.client_ip(), time.strftime("%d/%b/%Y:%H:%M:%S %z"), getattr(self, "requestline", ""), code, size,
+            headers.get("Referer", "-") if headers else "-", headers.get("User-Agent", "-") if headers else "-")
         with self.server.log_lock:
             log.write(line)
             log.flush()
@@ -239,6 +369,8 @@ class Gateway(BaseHTTPRequestHandler):
         pass
 
     def log_error(self, fmt, *args):
+        if fmt.startswith("Request timed out"):
+            return  # an idle keep-alive connection closed after KEEPALIVE_TIMEOUT: routine
         print("{} {}".format(self.client_ip(), fmt % args), file=sys.stderr, flush=True)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = handle_one
