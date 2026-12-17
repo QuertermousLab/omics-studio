@@ -17,16 +17,23 @@ import math
 import re
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 OUT_COLUMNS = ['chromosome', 'position', 'rsid', 'pvalue', 'neg_log_pvalue', 'ref', 'alt', 'beta', 'stderr_beta',
                'alt_allele_freq', 'hg19_locus']
 
 
-def neg_log10(p, z=None):
+def neg_log10(p, text=''):
     if p > 0:
         return -math.log10(p)
-    return 320.0  # underflow in the source: as large as a double allows
+    try:  # a p-value below a double's range (1e-569 reads as 0): exact from its text
+        exact = Decimal(str(text).strip())
+        if exact.is_finite() and exact > 0:
+            return float(-exact.log10())
+    except ArithmeticError:  # not a number (InvalidOperation), or beyond Decimal's range
+        pass
+    return 320.0  # no usable value: as large as a double allows
 
 
 def main():
@@ -65,7 +72,7 @@ def main():
             rsid = rsid if rsid.startswith('rs') else (get(f, 'variant_id') if get(f, 'variant_id').startswith('rs') else '.')
             na = lambda v: v if v not in ('', 'NA', 'nan') else '.'
             marker = re.match(r'(?:chr)?([0-9XY]+)[:_](\d+)', get(f, 'markername'))
-            lines.append('\t'.join([chrom, str(pos), rsid, get(f, 'p_value'), f'{neg_log10(p):.4g}',
+            lines.append('\t'.join([chrom, str(pos), rsid, get(f, 'p_value'), f'{neg_log10(p, get(f, "p_value")):.4g}',
                                     get(f, 'other_allele').upper(), get(f, 'effect_allele').upper(),
                                     na(get(f, 'beta')), na(get(f, 'standard_error')), na(get(f, 'effect_allele_frequency')),
                                     f'{marker[1]}:{marker[2]}' if marker else '.']))

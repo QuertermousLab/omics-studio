@@ -1,6 +1,7 @@
 """LocusCompare (locuscompare.py) on small tabix files written here: matching, the lead SNP, genes, study LD."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -129,6 +130,37 @@ class LocusCompareTest(unittest.TestCase):
                          [("artery_aorta", False), ("artery_coronary", True)])
         source["offerDownloaded"] = True  # liver is downloaded: offered too, never remote tissues outside the list
         self.assertEqual([t["key"] for t in self.lc.tissues(source)], ["artery_aorta", "artery_coronary", "liver"])
+
+    def test_underflowed_p_values_use_the_files_own_log_p(self):
+        # p-values below a double's range read as 0: the -log10 p column when the file has one, else the p text
+        gwas = Path(self.tmp.name) / "tiny.hg38.gwas.gz"
+        header = ["chromosome", "position", "rsid", "pvalue", "neg_log_pvalue", "ref", "alt"]
+        write_tabix(gwas, header, [("chr6", 1000, "rs1", "1.89e-569", "568.72", "A", "G"),
+                                   ("chr6", 2000, "rs2", "1e-6", "6", "C", "T"),
+                                   ("chr6", 3000, "rs3", "0", "341.5", "G", "A")], 1, 2)
+        rows, _ = self.lc.gwas_rows(gwas, "chr6", 1, 10000)
+        self.assertEqual([round(r["logp"], 2) for r in rows], [568.72, 6.0, 341.5])
+        self.assertEqual(rows[0]["p"], 0.0)  # p1 stays what the file's p reads as
+        result = self.lc.compare(gwas, "Tiny", "chr6", 1, 10000, population="study", gene="GENE1")
+        self.assertEqual({s["pos"]: s["logp1"] for s in result["snps"]}, {1000: 568.72, 2000: 6.0, 3000: 341.5})
+        self.assertEqual(result["lead"], "rs1")  # the largest -log10 p sum
+        self.assertAlmostEqual(locuscompare.neg_log10(0.0, None, "1.89e-569"), 568.7235, places=3)
+        self.assertEqual(locuscompare.neg_log10(0.0, None, "0"), 320.0)  # nothing better known
+        self.assertEqual(locuscompare.neg_log10(0.0, None, "NA"), 320.0)
+
+    def test_chromosome_lists_follow_the_file(self):
+        tabix = locuscompare.Tabix()
+        target = Path(self.tmp.name) / "later.tsv.gz"
+        self.assertEqual(tabix.query(target, "6", 1, 5000), [])  # not there yet: not remembered
+        header = ["gene_id", "chromosome", "position", "ref", "alt", "pvalue"]
+        write_tabix(target, header, [("ENSG1", 6, 1000, "A", "G", 1e-8)], 2, 3)
+        self.assertEqual(len(tabix.query(target, "6", 1, 5000)), 1)
+        # exported again with another chromosome
+        write_tabix(target, header, [("ENSG1", 7, 1000, "A", "G", 1e-8)], 2, 3)
+        stamp = target.stat().st_mtime + 5
+        os.utime(str(target), (stamp, stamp))
+        self.assertEqual(len(tabix.query(target, "7", 1, 5000)), 1)
+        self.assertEqual(tabix.query(target, "6", 1, 5000), [])
 
     def test_gtex_tissue_table(self):
         keys = [t[1] for t in locuscompare.GTEX_V8]

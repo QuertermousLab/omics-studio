@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from decimal import Decimal
 from pathlib import Path
 
 MAX_REGION = 3_000_000
@@ -123,12 +124,20 @@ def parse_float(value):
     return x if math.isfinite(x) else None
 
 
-def neg_log10(p, logp=None):
+def neg_log10(p, logp=None, text=""):
+    """-log10 p: the file's own -log10 p when given, else from p; a p that underflows a double (1e-569 reads as 0)
+    from its text when that is a number, else 320."""
     if logp is not None and logp >= 0:
         return logp
     if p is None:
         return None
     if p <= 0:
+        try:
+            exact = Decimal(str(text).strip())
+            if exact.is_finite() and exact > 0:
+                return max(0.0, float(-exact.log10()))
+        except ArithmeticError:  # not a number (InvalidOperation), or beyond Decimal's range
+            pass
         return 320.0
     return -math.log10(min(1.0, p))
 
@@ -170,10 +179,31 @@ class Tabix:
         self.remote_at = 0.0
 
     def chromosomes(self, target, cwd=None):
-        if target not in self.names:
-            result = subprocess.run(["tabix", "-l", str(target)], capture_output=True, text=True, timeout=60, cwd=cwd)
-            self.names[target] = result.stdout.split() if result.returncode == 0 else []
-        return self.names[target]
+        # remembered while the file and its index are unchanged; a failure (or no names) is not remembered
+        signature = self.signature(target)
+        cached = self.names.get(target)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        result = subprocess.run(["tabix", "-l", str(target)], capture_output=True, text=True, timeout=60, cwd=cwd)
+        names = result.stdout.split() if result.returncode == 0 else []
+        if names:
+            self.names[target] = (signature, names)
+        return names
+
+    @staticmethod
+    def signature(target):
+        """(mtime, size) of a local file and of its .tbi / .csi index; None for a remote one."""
+        text = str(target)
+        if text.startswith(("http://", "https://", "ftp://")):
+            return None
+        out = []
+        for path in (text, text + ".tbi", text + ".csi"):
+            try:
+                stat = os.stat(path)
+                out.append((stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                out.append(None)
+        return tuple(out)
 
     def query(self, target, chrom, start, end, cwd=None):
         names = self.chromosomes(target, cwd)
@@ -397,7 +427,8 @@ class LocusCompare:
             except ValueError:
                 continue
             p = parse_float(get("p"))
-            logp = neg_log10(p, parse_float(get("logp")) if p is None else None)
+            # the file's -log10 p column when p is missing or underflowed to 0
+            logp = neg_log10(p, parse_float(get("logp")) if p is None or p <= 0 else None, get("p"))
             if logp is None:
                 continue
             rsid = get("rsid")

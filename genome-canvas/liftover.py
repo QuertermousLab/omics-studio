@@ -255,7 +255,24 @@ NOT_CONVERTIBLE = {
     "hic": "Hi-C matrices are binned on one build: convert the pairs and rebuild the .hic",
     "bigbed": "convert the source BED instead (bigBed holds no editable text)",
     "gwas": "re-run the GWAS export with positions on the target build",
+    # server.py loads these as bedpe tracks; their columns 4-6 are name, score and value, not a second anchor
+    "interact": "convert the source BEDPE instead (an interact file keeps its anchors in other columns)",
+    "biginteract": "convert the source BEDPE instead (bigInteract holds no editable text)",
 }
+
+
+def _chain_names_chr(chain):
+    """True when a chain file names chromosomes "chr1" (UCSC), False for "1" (Ensembl), None when unreadable."""
+    try:
+        opener = gzip.open if str(chain).endswith(".gz") else open
+        with opener(str(chain), "rt", encoding="latin-1") as handle:
+            for _, line in zip(range(100), handle):
+                if line.startswith("chain"):
+                    fields = line.split()
+                    return len(fields) > 2 and fields[2].startswith("chr")
+    except (OSError, EOFError, zlib.error):
+        return None
+    return None
 
 
 def tool(name):
@@ -330,6 +347,7 @@ class Liftover:
         if not chain or not tool("liftOver"):
             raise ValueError("No liftover from {} to {} on this server".format(source, target))
         rows = []
+        prefixed = _chain_names_chr(chain)
         for line in str(text or "").splitlines()[:5000]:
             line = line.strip()
             if not line or line.startswith(("#", "track", "browser")):
@@ -339,6 +357,9 @@ class Liftover:
                 rows.append({"input": line, "error": "Not a region (chr:start-end or chr start end)"})
                 continue
             chrom, start, end = match.group(1), int(match.group(2).replace(",", "")), int(match.group(3).replace(",", ""))
+            # a chain file with UCSC names ("chr9") does not map "9": name it as the chain does ("MT" -> "chrM")
+            if prefixed and re.fullmatch(r"[0-9]+|[XYM]|MT", chrom, re.IGNORECASE):
+                chrom = "chrM" if chrom.upper() == "MT" else "chr" + chrom.upper()
             # chr:start-end is 1-based like a locus; BED columns are 0-based
             zero_based = start - 1 if ":" in line.split()[0] else start
             if end <= zero_based:
@@ -416,11 +437,14 @@ class Liftover:
 
     def _update(self, job_id, **values):
         with self.lock:
-            self.jobs[job_id].update(values)
+            if job_id in self.jobs:  # start() keeps only the newest 200 jobs
+                self.jobs[job_id].update(values)
 
     def _run(self, job_id, source_path, folder, done_hook):
         with self.slots:
             job = self.job(job_id)
+            if job is None:  # dropped from the job list while it waited
+                return
             self._update(job_id, status="running", message="Converting {} → {}".format(job["source"], job["target"]))
             work = folder.parent / (folder.name + ".part-" + secrets.token_hex(4))
             try:
@@ -551,12 +575,22 @@ class Liftover:
         with opener(str(source_path), "rt", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 lines.append(line.rstrip("\n"))
+        # a column-name row without "#" (chrom1, start1, end1, ...): the first data row with no number in any of
+        # the four coordinate columns; kept as it is in the output
+        header = None
+        for i, line in enumerate(lines):
+            if not line.strip() or line.startswith(("#", "track")):
+                continue
+            fields = line.split("\t")
+            if len(fields) >= 6 and not any(fields[k].strip().isdigit() for k in (1, 2, 4, 5)):
+                header = i
+            break
         with tempfile.TemporaryDirectory() as directory:
             given = Path(directory) / "ends.bed"
             with given.open("w") as handle:
                 for i, line in enumerate(lines):
                     fields = line.split("\t")
-                    if line.startswith(("#", "track")) or len(fields) < 6:
+                    if line.startswith(("#", "track")) or len(fields) < 6 or i == header:
                         continue
                     handle.write("{}\t{}\t{}\ta{}\n{}\t{}\t{}\tb{}\n".format(fields[0], fields[1], fields[2], i, fields[3], fields[4], fields[5], i))
             mapped, unmapped = Path(directory) / "out.bed", Path(directory) / "unmapped.bed"
@@ -568,7 +602,7 @@ class Liftover:
         with open(str(target), "w", encoding="utf-8") as handle:
             for i, line in enumerate(lines):
                 fields = line.split("\t")
-                if line.startswith(("#", "track")):
+                if line.startswith(("#", "track")) or i == header:
                     handle.write(line + "\n")
                 elif "a{}".format(i) in ends and "b{}".format(i) in ends:
                     handle.write("\t".join(ends["a{}".format(i)] + ends["b{}".format(i)] + fields[6:]) + "\n")

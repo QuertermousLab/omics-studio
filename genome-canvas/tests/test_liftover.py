@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import liftover
 
@@ -100,6 +101,83 @@ class LiftoverRulesTests(unittest.TestCase):
         if liftover.tool("CrossMap"):
             self.assertIsNone(self.tools.why_not("bigwig", "hg19", "hg38"))
             self.assertIn("FASTA", self.tools.why_not("vcf", "hg19", "hg38"))
+        # interact files load as bedpe tracks, but their columns 4-6 are not a second anchor
+        self.assertIn("BEDPE", self.tools.why_not("interact", "hg19", "hg38"))
+        self.assertIn("BEDPE", self.tools.why_not("biginteract", "hg19", "hg38"))
+
+
+def fake_liftover(calls):
+    """subprocess.run standing in for UCSC liftOver (an identity chain): every region maps unchanged."""
+    def run(command, **kwargs):
+        positional = [Path(str(arg)) for arg in command if not str(arg).startswith("-")]
+        given, mapped, unmapped = positional[1], positional[3], positional[4]  # liftOver in chain out unmapped
+        text = given.read_text()
+        calls.append(text)
+        lines = []
+        for line in text.splitlines():
+            fields = line.split("\t")
+            int(fields[1]), int(fields[2])  # liftOver: "Expecting integer field 2"
+            lines.append("\t".join(fields) + "\n")
+        mapped.write_text("".join(lines))
+        unmapped.write_text("")
+        return mock.Mock(returncode=0)
+    return run
+
+
+class LiftoverConversionTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.folder = Path(self.temporary.name)
+        self.chains = self.folder / "chains"
+        self.chains.mkdir()
+        self.tools = liftover.Liftover(self.chains, self.folder / "out")
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def write_chain(self, name, chromosome):
+        line = "chain 1000 {0} 1000000 + 0 1000000 {0} 1000000 + 0 1000000 1\n1000000\n\n".format(chromosome)
+        (self.chains / name).write_bytes(gzip.compress(line.encode()))
+
+    def test_regions_without_chr_use_the_chain_files_names(self):
+        self.write_chain("hg19ToHg38.over.chain.gz", "chr9")
+        calls = []
+        with mock.patch.object(liftover, "tool", return_value="liftOver"), \
+                mock.patch.object(liftover.subprocess, "run", side_effect=fake_liftover(calls)):
+            rows = self.tools.regions("9:22125503-22125503\nchr9:22125503-22125503\nMT:10-20\nscaffold_1:5-10", "hg19", "hg38")
+        self.assertEqual([line.split("\t")[0] for line in calls[0].splitlines()], ["chr9", "chr9", "chrM", "scaffold_1"])
+        self.assertEqual(rows[0]["mapped"], rows[1]["mapped"])
+        self.assertEqual(rows[0]["input"], "9:22125503-22125503")
+        self.assertEqual(rows[0]["mapped"][0]["locus"], "chr9:22,125,503-22,125,503")
+        # a chain file that names chromosomes "9" (Ensembl) gets them as given
+        self.write_chain("hg38ToHg19.over.chain.gz", "9")
+        calls = []
+        with mock.patch.object(liftover, "tool", return_value="liftOver"), \
+                mock.patch.object(liftover.subprocess, "run", side_effect=fake_liftover(calls)):
+            self.tools.regions("9:100-200", "hg38", "hg19")
+        self.assertEqual(calls[0].split("\t")[0], "9")
+
+    def test_bedpe_with_a_column_name_row(self):
+        chain = self.folder / "c.chain"
+        source = self.folder / "loops.hg19.bedpe"
+        source.write_text("chrom1\tstart1\tend1\tchrom2\tstart2\tend2\tname\n"
+                          "chr9\t100\t200\tchr9\t900\t1000\tloop1\n")
+        target = self.folder / "loops.hg38.bedpe"
+        calls = []
+        with mock.patch.object(liftover, "tool", return_value="liftOver"), \
+                mock.patch.object(liftover.subprocess, "run", side_effect=fake_liftover(calls)):
+            liftover.Liftover._bedpe(source, str(chain), target)
+        self.assertEqual(target.read_text(), source.read_text())  # identity chain: same pairs, the header kept
+        # a file whose first row is data is read as before
+        source.write_text("#chrom1\tstart1\tend1\tchrom2\tstart2\tend2\n" "chr9\t100\t200\tchr9\t900\t1000\n")
+        with mock.patch.object(liftover, "tool", return_value="liftOver"), \
+                mock.patch.object(liftover.subprocess, "run", side_effect=fake_liftover(calls)):
+            liftover.Liftover._bedpe(source, str(chain), target)
+        self.assertEqual(target.read_text(), source.read_text())
+
+    def test_a_dropped_job_is_not_updated(self):
+        self.tools._update("gone", status="done")  # no KeyError
+        self.assertIsNone(self.tools.job("gone"))
 
 
 if __name__ == "__main__":

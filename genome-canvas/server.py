@@ -412,6 +412,22 @@ def detect_format(filename):
     return "auto", "annotation"
 
 
+def liftover_format(path, file_format):
+    """The format liftover.py is asked to convert: interact and bigInteract files load as bedpe tracks, but their
+    columns 4-6 are a name, score and value, not the second anchor a BEDPE has there."""
+    name = format_filename(path).lower()
+    if name.endswith(".biginteract"):
+        return "biginteract"
+    if name.endswith(".interact"):
+        return "interact"
+    return file_format
+
+
+def reference_id(name):
+    """A reference's id from its file name: the name without its FASTA (or 2bit) extension."""
+    return re.sub(r"\.(fa|fasta|fna)(\.b?gz)?$|\.2bit$", "", name, flags=re.IGNORECASE) or name
+
+
 def is_track_file(path):
     if path.name.lower().endswith(TRACK_SUFFIXES):
         return True
@@ -468,6 +484,73 @@ def index_candidates(path, sibling_names=None):
 
 
 REGION_TABLE_SUFFIXES = (".csv", ".csv.gz", ".tsv", ".tsv.gz", ".txt", ".txt.gz", ".xls", ".tab", ".zip", ".bz2", ".gz")
+
+# What /data/ serves: track files, their indexes (IGV.js also asks for .gzi and .idx on its own) and the region
+# tables GREAT reads through /data/. Anything else under a data root is answered 404, as are files in this
+# application's own state, databases and dot-files or dot-folders (see servable_data_file).
+INDEX_SUFFIXES = (".bai", ".crai", ".tbi", ".csi", ".fai", ".gzi", ".idx")
+DATA_FILE_SUFFIXES = TRACK_SUFFIXES + INDEX_SUFFIXES + REGION_TABLE_SUFFIXES
+DATABASE_FILE = re.compile(r"\.(sqlite3?|db)(-wal|-shm|-journal)?(\.(gz|bgz|bz2|zip))?$", re.IGNORECASE)
+# Content types /data/ keeps; anything else (HTML, SVG, XML, scripts, PDF, ...) is sent as application/octet-stream.
+SAFE_DATA_CONTENT_TYPES = ("text/plain", "text/csv", "text/tab-separated-values", "application/zip",
+                           "application/gzip", "application/x-gzip", "application/vnd.ms-excel")
+PRIVATE_STATE_PATHS = {}
+
+
+def private_state_paths():
+    """This application's own files and folders, never served from a data root that happens to contain them."""
+    candidates = [STATE_DIR, SESSION_DIR, PROFILE_DIR, WORKSPACE_DB_FILE, CONFIG_FILE, APP_DIR.parent / "state",
+                  APP_DIR.parent / "deploy" / "site.env", APP_DIR.parent / "hub" / "config.json"]
+    auth_folder = os.environ.get("OMICS_CANVAS_AUTH", "").strip()
+    if auth_folder:
+        candidates.append(Path(os.path.expanduser(auth_folder)))
+    key = tuple(str(candidate) for candidate in candidates)
+    found = PRIVATE_STATE_PATHS.get(key)  # resolved once: every /data/ request checks them
+    if found is None:
+        found = []
+        for candidate in candidates:
+            found.append(normalized_absolute(candidate))
+            try:
+                found.append(Path(candidate).resolve())
+            except (OSError, RuntimeError):
+                pass
+        PRIVATE_STATE_PATHS.clear()
+        PRIVATE_STATE_PATHS[key] = found
+    return found
+
+
+def has_dot_part(path, root):
+    """True when a part of `path` below `root` (all of it when it is outside `root`) starts with a dot."""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = path.parts
+    return any(part.startswith(".") for part in parts)
+
+
+def servable_data_file(path, root_path):
+    """True when /data/ may serve `path` (a lexical path inside the data root `root_path`): its name, or the name of
+    its symlink target (as is_track_file reads it), is a track, index or region table; and neither the path nor
+    its target is a database, lies in a dot-file or dot-folder, or lies in this application's private state."""
+    lexical = normalized_absolute(path)
+    try:
+        resolved = lexical.resolve()
+        resolved_root = Path(root_path).resolve()
+    except (OSError, RuntimeError):
+        return False
+    names = (lexical.name.lower(), resolved.name.lower())
+    if not any(name.endswith(DATA_FILE_SUFFIXES) for name in names):
+        return False
+    if any(DATABASE_FILE.search(name) for name in names):
+        return False
+    if has_dot_part(lexical, normalized_absolute(root_path)) or has_dot_part(resolved, resolved_root):
+        return False
+    return not any(within_root(lexical, private) or within_root(resolved, private) for private in private_state_paths())
+
+
+def data_content_type(name):
+    content_type = mimetypes.guess_type(name)[0]
+    return content_type if content_type in SAFE_DATA_CONTENT_TYPES else "application/octet-stream"
 
 
 def directory_payload(root_id, relative_path, roots=None, region_tables=False):
@@ -823,12 +906,14 @@ def calculate_local_ld(chromosome, start, end, lead_position, lead_ref, lead_alt
             "variants": [],
         }
 
+    # The cache holds the rounded window's LD as PLINK computes it; each request takes its own interval from it,
+    # so a cached answer is the same as a fresh one.
     cache_key = (chromosome, rounded_start, rounded_end, lead_position, str(lead_ref), str(lead_alt))
     now = time.time()
     with LD_CACHE_LOCK:
         cached = LD_CACHE.get(cache_key)
         if cached and now - cached[0] < LD_CACHE_TTL_SECONDS:
-            return cached[1]
+            return ld_payload(label, chromosome, start, end, max_window, *cached[1])
 
     bfile = formatted_ld_path(settings.get("bfileTemplate"), chromosome)
     vcf_path = formatted_ld_path(settings.get("vcfTemplate"), chromosome)
@@ -867,14 +952,25 @@ def calculate_local_ld(chromosome, start, end, lead_position, lead_ref, lead_alt
             output_path = Path(str(prefix) + ".vcor")
             if not output_path.is_file():
                 raise ValueError("PLINK did not create an LD result")
-            variants = parse_plink_ld_output(output_path.read_text(encoding="utf-8"), start, end)
+            window_variants = parse_plink_ld_output(output_path.read_text(encoding="utf-8"))
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         print("Warning: local LD calculation failed: {}".format(exc), file=sys.stderr)
         return {"available": False, "label": label, "reason": "Local LD calculation failed", "variants": []}
 
+    with LD_CACHE_LOCK:
+        if len(LD_CACHE) >= MAX_LD_CACHE_ENTRIES:
+            oldest = min(LD_CACHE, key=lambda key: LD_CACHE[key][0])
+            LD_CACHE.pop(oldest, None)
+        LD_CACHE[cache_key] = (now, (reference, window_variants))
+    return ld_payload(label, chromosome, start, end, max_window, reference, window_variants)
+
+
+def ld_payload(label, chromosome, start, end, max_window, reference, window_variants):
+    """The /api/gwas-ld answer for start-end from the LD of its rounded window (which stays unchanged)."""
+    variants = [item for item in window_variants if start <= item["position"] <= end]
     if not any(item["position"] == reference["position"] for item in variants):
         variants.append({**reference, "r2": 1.0})
-    payload = {
+    return {
         "available": True,
         "label": label,
         "build": "GRCh37",
@@ -885,12 +981,6 @@ def calculate_local_ld(chromosome, start, end, lead_position, lead_ref, lead_alt
         "reference": reference,
         "variants": variants,
     }
-    with LD_CACHE_LOCK:
-        if len(LD_CACHE) >= MAX_LD_CACHE_ENTRIES:
-            oldest = min(LD_CACHE, key=lambda key: LD_CACHE[key][0])
-            LD_CACHE.pop(oldest, None)
-        LD_CACHE[cache_key] = (now, payload)
-    return payload
 
 
 def decode_public_text(body, charset="utf-8"):
@@ -1247,6 +1337,8 @@ def normalized_trackset(payload):
         path = resolve_data_path(root_id, relative, DATA_ROOTS)
         if not path.is_file() or not is_track_file(path):
             raise ValueError("Not a track file: /{}".format(relative))
+        if private_liftover(path):
+            raise ValueError("Tracksets are shared with everyone: /{} was converted from a Home folder".format(relative))
         file_format, _ = detect_format(format_filename(path))
         if mode == "overlay" and file_format not in OVERLAY_FORMATS:
             raise ValueError("Only signal files (bigWig, bedGraph, wig) can be overlaid: {}".format(path.name))
@@ -1300,7 +1392,7 @@ def check_shared_tracks(store, force=False):
             try:
                 path = resolve_data_path(item["root"], item["path"], DATA_ROOTS)
                 stat = path.stat()
-                if not path.is_file():
+                if not path.is_file() or private_liftover(path):  # a Home folder's conversion is never listed
                     raise FileNotFoundError(item["path"])
             except (OSError, PermissionError):
                 gone.append((item["root"], item["path"]))
@@ -1339,7 +1431,7 @@ def seed_shared_tracks(store, home_root=HOME_ROOT):
                 continue
             try:
                 candidate = resolve_data_path(parts[0], "/".join(parts[1:]), DATA_ROOTS)
-                if not candidate.is_file() or not is_track_file(candidate):
+                if not candidate.is_file() or not is_track_file(candidate) or private_liftover(candidate):
                     continue
                 stat = candidate.stat()
                 file_format, _ = detect_format(format_filename(candidate))
@@ -1375,10 +1467,38 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         print("{} - {}".format(self.address_string(), fmt % args))
 
     def end_headers(self):
+        if not self.close_connection and not getattr(self, "_interim_response", False) and self.request_body_unread():
+            # answered without reading the body the request declared: its bytes must never be parsed as the next
+            # request on this connection (send_header sets close_connection)
+            self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         super().end_headers()
+
+    def handle_expect_100(self):
+        self._interim_response = True  # "100 Continue": the body is read after it
+        try:
+            return super().handle_expect_100()
+        finally:
+            self._interim_response = False
+
+    def request_body_unread(self):
+        """True when the current request declared a body (Content-Length > 0, an invalid one, or any
+        Transfer-Encoding, which this server never decodes) that has not been read."""
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return False
+        if headers.get("Transfer-Encoding"):
+            return True
+        length = headers.get("Content-Length")
+        if length is None:
+            return False
+        try:
+            declared = int(length)
+        except ValueError:
+            return True
+        return declared != 0 and getattr(self, "_body_read_for", None) is not headers
 
     def accepts_gzip(self):
         accepted = False
@@ -1466,6 +1586,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
         except OSError:
             return False
+        self._body_read_for = self.headers
         return True
 
     def authenticated_user(self):
@@ -1707,6 +1828,9 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             self.send_api_error(403, str(exc))
         except (OSError, ValueError) as exc:
             self.send_api_error(400, str(exc))
+        except subprocess.TimeoutExpired as exc:  # tabix or plink2 (LocusCompare) ran out of time
+            program = Path(str(exc.cmd[0] if isinstance(exc.cmd, (list, tuple)) and exc.cmd else exc.cmd)).name
+            self.send_api_error(504, "{} did not finish within {:g} s: try again or a smaller region".format(program, exc.timeout))
 
     def do_POST(self):
         if not self.signed_in():
@@ -1752,8 +1876,10 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         if length <= 0 or length > maximum_bytes:
             raise ValueError("{} must be between 1 byte and 5 MB".format(label))
 
+        body = self.rfile.read(length)
+        self._body_read_for = self.headers
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ValueError("Invalid JSON")
         if not isinstance(payload, dict):
@@ -1940,7 +2066,8 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             roots = self.data_roots()
             root_id = str(body.get("root") or "")
             path = resolve_data_path(root_id, str(body.get("path") or ""), roots)
-            if not path.is_file() or not is_track_file(path):
+            # the converted file is served through /data/: convert only what /data/ would serve
+            if not path.is_file() or not is_track_file(path) or not servable_data_file(path, roots[root_id]["path"]):
                 raise ValueError("Track file not found or unsupported")
             file_format, _ = detect_format(format_filename(path))
             source = liftover_tools.canonical_build(body.get("from"))
@@ -1950,8 +2077,9 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             target = liftover_tools.canonical_build(body.get("to"))
             if not source or not target:
                 raise ValueError("Choose the build the file is on and the one to convert it to")
-            job = LIFTOVER.start(path, file_format, source, target, "{}:{}".format(root_id, path),
-                                 private=root_id not in DATA_ROOTS)
+            # a file converted from a Home folder stays private when it is converted again
+            job = LIFTOVER.start(path, liftover_format(path, file_format), source, target, "{}:{}".format(root_id, path),
+                                 private=root_id not in DATA_ROOTS or private_liftover(path))
         except FileNotFoundError as exc:
             self.send_api_error(404, str(exc))
             return
@@ -2159,7 +2287,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
 
         if track_type == "reference":
             reference = {
-                "id": path.stem.replace(".fa", ""),
+                "id": reference_id(path.name),
                 "name": path.name,
             }
             if file_format == "2bit":
@@ -2177,7 +2305,8 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         # the build the file says it is on (a few KB of its header, or its name): the page offers a liftover
         build = liftover_tools.detect_build(path, file_format)
         if build:
-            build["liftover"] = LIFTOVER.why_not(file_format, build["build"], liftover_tools.canonical_build(query.get("genome", [""])[0]) or "")
+            build["liftover"] = LIFTOVER.why_not(liftover_format(path, file_format), build["build"],
+                                                 liftover_tools.canonical_build(query.get("genome", [""])[0]) or "")
         self.send_json({"kind": "track", "track": track, "build": build, "file": {"root": root_id, "path": str(path.relative_to(root_path))}})
 
     def handle_shared_tracks(self, query):
@@ -2273,29 +2402,36 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def handle_data_file(self, raw_path, query=None):
-        path = self.data_file_path(raw_path)
-        if path is None:
+        try:
+            location = self.data_file_location(raw_path)
+        except FileNotFoundError:
+            # one answer for a missing file and a refused one (below), so the reply does not tell which it is
+            raise FileNotFoundError("Data file not found")
+        if location is None:
             return
+        root_path, path = location
         companion = (query or {}).get("companion", [""])[0]
         if companion:
             matches = [candidate for candidate in index_candidates(path) if candidate.name == companion]
             if not matches:
                 raise FileNotFoundError("Track companion file not found")
             path = matches[0]
-        if not path.is_file():
+        if not servable_data_file(path, root_path) or not path.is_file():
             raise FileNotFoundError("Data file not found")
 
-        self.send_file(path, compressible=path.name.lower().endswith(PLAIN_TEXT_TRACK_SUFFIXES))
+        self.send_file(path, compressible=path.name.lower().endswith(PLAIN_TEXT_TRACK_SUFFIXES),
+                       content_type=data_content_type(path.name))
 
     def handle_locuscompare(self, query):
         q = lambda name: query.get(name, [""])[0]
         track = unquote(urlparse(q("track")).path)
         if "/data/" not in track:
             raise ValueError("LocusCompare reads GWAS tracks from the Genome Canvas data folders")
-        path = self.data_file_path("/data/" + track.split("/data/", 1)[1])
-        if path is None:
+        location = self.data_file_location("/data/" + track.split("/data/", 1)[1])
+        if location is None:
             return
-        if not path.is_file():
+        root_path, path = location
+        if not servable_data_file(path, root_path) or not path.is_file():
             raise FileNotFoundError("GWAS file not found")
         if not index_candidates(path):
             raise ValueError("LocusCompare needs an indexed GWAS file (BGZF + Tabix)")
@@ -2307,8 +2443,9 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             path, q("label") or path.name, q("chrom"), start, end, source_id=q("source"), tissue_key=q("tissue"),
             gene=q("gene"), population=q("ld") or "EUR", lead=q("lead"), subset=q("subset")))
 
-    def data_file_path(self, raw_path):
-        """The file of a /data/ URL, as handle_data_file serves it (None after asking for a workspace)."""
+    def data_file_location(self, raw_path):
+        """(data root folder, file) of a /data/ URL, as handle_data_file serves it (None after asking for a
+        workspace)."""
         remainder = raw_path[len("/data/"):]
         if "/" not in remainder:
             raise FileNotFoundError("Missing data path")
@@ -2347,9 +2484,10 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             root_id, encoded_relative = first_segment, remaining
             roots = self.data_roots()
         relative_path = "/".join(unquote(part) for part in encoded_relative.split("/"))
-        return resolve_data_path(root_id, relative_path, roots)
+        path = resolve_data_path(root_id, relative_path, roots)
+        return roots[root_id]["path"], path
 
-    def send_compressed_file(self, path, stat, cache_control):
+    def send_compressed_file(self, path, stat, cache_control, content_type=None):
         """Send a whole plain-text track gzip encoded; returns False to fall back."""
         etag = '"{:x}-{:x}-gzip"'.format(stat.st_mtime_ns, stat.st_size)
         if self.headers.get("If-None-Match") == etag:
@@ -2362,7 +2500,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         body = FILE_MEMORY_CACHE.get(path, stat, True)
         if body is None:
             return False
-        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        content_type = content_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Encoding", "gzip")
@@ -2382,7 +2520,8 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
                 pass
         return True
 
-    def send_file(self, path, cache_control="private, max-age=300", memory_cache=False, compressible=False):
+    def send_file(self, path, cache_control="private, max-age=300", memory_cache=False, compressible=False,
+                  content_type=None):
         stat = path.stat()
         size = stat.st_size
         etag = '"{:x}-{:x}"'.format(stat.st_mtime_ns, size)
@@ -2391,7 +2530,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
 
         if (compressible and not range_header and size >= GZIP_MIN_BYTES
                 and size <= FILE_MEMORY_CACHE.item_limit and self.accepts_gzip()
-                and self.send_compressed_file(path, stat, cache_control)):
+                and self.send_compressed_file(path, stat, cache_control, content_type)):
             return
 
         if range_header:
@@ -2419,7 +2558,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             return
 
         length = 0 if size == 0 else end - start + 1
-        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        content_type = content_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(length))

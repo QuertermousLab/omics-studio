@@ -824,6 +824,244 @@ subGroups biosample=Heart assay=RNA_seq
         status, _, _ = self.request("GET", "/api/liftover/jobs/abcdef123456")
         self.assertEqual(status, 404)
 
+    # ------------------------------------------------------------ /data/ serves tracks, never other files
+
+    def test_data_serves_every_track_index_and_region_table_format(self):
+        folder = self.root / "formats"
+        folder.mkdir()
+        for suffix in server.TRACK_SUFFIXES + server.INDEX_SUFFIXES + server.REGION_TABLE_SUFFIXES:
+            name = "file" + suffix.upper() if suffix == ".bed" else "file" + suffix  # suffixes match in any case
+            (folder / name).write_bytes(b"0123456789")
+            for url in ("/data/test/formats/" + name, "/data/{}/test/formats/{}".format(self.alice_workspace_id, name)):
+                status, headers, body = self.request("GET", url, headers={"Range": "bytes=2-4"})
+                self.assertEqual((status, body), (206, b"234"), url)
+                self.assertNotIn(headers["Content-Type"], ("text/html", "image/svg+xml"))
+        # a link with no extension to a track file is served (it is listed too), and so are the target's indexes
+        (self.root / "genome-link").symlink_to(self.linked_bam_target)
+        status, _, body = self.request("GET", "/data/test/genome-link")
+        self.assertEqual((status, body), (200, b"bam-placeholder"))
+        status, _, body = self.request("GET", "/data/test/genome-link?companion=reads.bam.bai")
+        self.assertEqual((status, body), (200, b"bam-index"))
+        # a file in a Home folder, through the workspace's own URL
+        home_id = hashlib.sha256(str(self.alice_home).encode("utf-8")).hexdigest()[:12]
+        status, _, body = self.request("GET", "/data/{}/{}/private.bed".format(self.alice_workspace_id, home_id))
+        self.assertEqual((status, body), (200, b"chr2\t30\t40\tprivate\n"))
+
+    def test_data_refuses_private_state_databases_dot_files_and_other_files(self):
+        state = self.root / "state-folder"
+        (state / "sessions").mkdir(parents=True)
+        (state / "sessions" / "view.bed").write_bytes(b"secret")
+        (self.root / ".ssh").mkdir()
+        (self.root / ".ssh" / "id_rsa.txt").write_bytes(b"secret")
+        (self.root / ".hidden.bed").write_bytes(b"secret")
+        (self.root / "site.env").write_bytes(b"secret")
+        (self.root / "notes.json").write_bytes(b"secret")
+        (self.root / "page.html").write_bytes(b"<script>secret</script>")
+        (self.root / "backup.sqlite3.gz").write_bytes(b"secret")
+        (self.alice_home / ".config").mkdir()
+        (self.alice_home / ".config" / "token.bed").write_bytes(b"secret")
+        # links with a track's name to a database, a dot-folder and the state folder
+        (self.root / "db.bed").symlink_to(self.root / "workspaces.sqlite3")
+        (self.root / "key.bed").symlink_to(self.root / ".ssh" / "id_rsa.txt")
+        (self.root / "view.bed").symlink_to(state / "sessions" / "view.bed")
+        home_id = hashlib.sha256(str(self.alice_home).encode("utf-8")).hexdigest()[:12]
+        refused = [
+            "/data/test/workspaces.sqlite3", "/data/test/backup.sqlite3.gz", "/data/test/.ssh/id_rsa.txt",
+            "/data/test/%2Essh/id_rsa.txt", "/data/test/.hidden.bed", "/data/test/site.env", "/data/test/notes.json",
+            "/data/test/page.html", "/data/test/db.bed", "/data/test/key.bed", "/data/test/view.bed",
+            "/data/test/state-folder/sessions/view.bed", "/data/test/linked-data/../.ssh/id_rsa.txt",
+            "/data/{}/test/workspaces.sqlite3".format(self.alice_workspace_id),
+            "/data/{}/test/key.bed".format(self.alice_workspace_id),
+            "/data/{}/{}/.config/token.bed".format(self.alice_workspace_id, home_id),
+        ]
+        missing = self.request("GET", "/data/test/no-such-file.sqlite3")
+        self.assertEqual(missing[0], 404)
+        with mock.patch.object(server, "STATE_DIR", state):
+            for url in refused:
+                status, _, body = self.request("GET", url, headers={"Range": "bytes=0-5"})
+                self.assertEqual(status, 404, url)
+                self.assertEqual(body, missing[2], url)  # the same answer as a file that does not exist
+                self.assertNotIn(b"secret", body)
+            # a companion is only one of the track's own index names
+            self.assertEqual(self.request("GET", "/data/test/sample.bed?companion=..%2Fworkspaces.sqlite3")[0], 404)
+            # leaving the data root, also percent-encoded
+            for url in ("/data/test/../../etc/passwd", "/data/test/%2e%2e/%2e%2e/etc/passwd"):
+                self.assertEqual(self.request("GET", url)[0], 403, url)
+            # LocusCompare reads only what /data/ serves
+            status, _, body = self.request("GET", "/api/locuscompare?track=/data/test/view.bed&chrom=chr1&start=1&end=10")
+            self.assertEqual(status, 404, body)
+        # active content is never sent as such (an allowed .gz name can hide any type)
+        for name in ("x.html.gz", "x.svg.gz", "x.js.gz"):
+            (self.root / name).write_bytes(b"<script>alert(1)</script>")
+            status, headers, _ = self.request("GET", "/data/test/" + name)
+            self.assertEqual((status, headers["Content-Type"]), (200, "application/octet-stream"), name)
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        status, headers, _ = self.request("GET", "/data/test/sample.bed")
+        self.assertEqual(status, 200)
+
+    def test_reference_id_strips_only_the_fasta_extension(self):
+        for name, expected in (("hg38.fa", "hg38"), ("hg38.fa.gz", "hg38"), ("hg38.fasta", "hg38"), ("hg38.2bit", "hg38"),
+                               ("my.fasta.gz", "my"), ("my.fast.fa", "my.fast"), ("GRCh38.p14.genome.fa", "GRCh38.p14.genome"),
+                               ("mm10.FA", "mm10"), ("genome", "genome")):
+            self.assertEqual(server.reference_id(name), expected, name)
+        (self.root / "my.fasta.gz").write_bytes(b"x")
+        status, _, body = self.request("GET", "/api/track?root=test&path=my.fasta.gz")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["reference"]["id"], "my")
+
+    def test_ld_cache_answers_like_a_fresh_calculation(self):
+        panel = self.root / "panel"
+        panel.mkdir()
+        for suffix in (".bed", ".bim", ".fam"):
+            (panel / ("chr9" + suffix)).write_bytes(b"x")
+        (panel / "chr9.vcf.gz").write_bytes(b"x")
+        (panel / "chr9.vcf.gz.tbi").write_bytes(b"x")
+        positions = list(range(100010, 149990, 500))
+        calls = []
+
+        def plink(command, **kwargs):
+            calls.append(command)
+            out = command[command.index("--out") + 1]
+            Path(out + ".vcor").write_text("#CHROM_A\tPOS_A\tID_A\tCHROM_B\tPOS_B\tID_B\tREF_B\tALT1_B\tUNPHASED_R2\n" + "".join(
+                "9\t125000\trsLead\t9\t{0}\trs{0}\tA\tG\t0.5\n".format(position) for position in positions))
+            return mock.Mock(returncode=0)
+
+        settings = {"bfileTemplate": str(panel / "chr{chrom}"), "vcfTemplate": str(panel / "chr{chrom}.vcf.gz")}
+        reference = {"position": 125000, "id": "rsLead", "ref": "A", "alt": "G"}
+        with mock.patch.object(server, "ld_reference_settings", return_value=settings), \
+                mock.patch.object(server, "resolve_ld_reference_variant", return_value=reference), \
+                mock.patch.object(server.subprocess, "run", side_effect=plink):
+            server.LD_CACHE.clear()
+            narrow = server.calculate_local_ld("9", 120000, 130000, 125000, "A", "G")
+            wide = server.calculate_local_ld("9", 101000, 149000, 125000, "A", "G")  # the same 50 kb window
+            self.assertEqual(len(calls), 1)  # the second came from the cache
+            server.LD_CACHE.clear()
+            fresh = server.calculate_local_ld("9", 101000, 149000, 125000, "A", "G")
+            server.LD_CACHE.clear()
+        self.assertEqual(wide, fresh)
+        self.assertEqual(len(wide["variants"]), len([p for p in positions if 101000 <= p <= 149000]) + 1)  # + the lead
+        self.assertEqual(len(narrow["variants"]), len([p for p in positions if 120000 <= p <= 130000]) + 1)
+        self.assertEqual((wide["start"], wide["end"]), (101000, 149000))
+
+    def test_a_tool_timeout_is_answered(self):
+        def slow(*args, **kwargs):
+            raise server.subprocess.TimeoutExpired(["/usr/bin/tabix", "x"], 60)
+        with mock.patch.object(server.LOCUSCOMPARE, "compare", side_effect=slow):
+            status, _, body = self.request("GET", "/api/locuscompare?track=/data/test/study.hg38.gwas.gz&chrom=chr1&start=1&end=1000")
+        self.assertEqual(status, 504, body)
+        self.assertIn("tabix did not finish within 60 s", json.loads(body)["error"])
+
+    def test_private_liftover_outputs_never_reach_the_shared_lists(self):
+        liftover_dir = self.root / "liftover"
+        private = liftover_dir / "private" / "abc123"
+        private.mkdir(parents=True)
+        (private / "secret.hg38.bed").write_bytes(b"chr1\t1\t2\n")
+        relative = "liftover/private/abc123/secret.hg38.bed"
+        with mock.patch.object(server, "LIFTOVER_DIR", liftover_dir):
+            # loading it does not share it (as before)
+            status, _, _ = self.request("GET", "/api/track?root=test&path=" + relative)
+            self.assertEqual(status, 200)
+            self.assertEqual(self.shared_tracks(), [])
+            # nor does a saved view that holds it
+            server.SESSION_DIR.mkdir(parents=True, exist_ok=True)
+            view = {"tracks": [{"url": "/data/{}/test/{}".format(self.alice_workspace_id, relative)}, {"url": "/data/test/sample.bed"}]}
+            (server.SESSION_DIR / "privatelink.json").write_text(json.dumps({"state": view}))
+            self.assertEqual(server.seed_shared_tracks(self.workspace_store, self.home_root), 1)
+            self.assertEqual([item["path"] for item in self.shared_tracks()], ["sample.bed"])
+            # a row that got onto the list before is dropped
+            self.workspace_store.seed_shared_track("test", relative, "secret.hg38.bed", "bed", "track", 9, 0, "hg38", None,
+                                                   "2026-01-01T00:00:00+00:00")
+            self.assertEqual([item["path"] for item in self.shared_tracks()], ["sample.bed"])
+            # nor can it join a trackset
+            status, _, body = self.post_json("/api/tracksets", {"name": "Leak", "members": [{"root": "test", "path": relative}]})
+            self.assertEqual(status, 400, body)
+            # converting it again keeps the new file private
+            job = {"id": "abcdef123456", "key": "k", "status": "queued", "outputPath": None}
+            with mock.patch.object(server.LIFTOVER, "start", return_value=job) as start:
+                status, _, body = self.post_json("/api/liftover/files", {"root": "test", "path": relative, "from": "hg38", "to": "hg19"})
+                self.assertEqual(status, 202, body)
+                self.assertTrue(start.call_args[1]["private"])
+                status, _, body = self.post_json("/api/liftover/files", {"root": "test", "path": "sample.bed", "from": "hg38", "to": "hg19"})
+                self.assertEqual(status, 202, body)
+                self.assertFalse(start.call_args[1]["private"])
+
+    def test_interact_files_are_not_offered_for_liftover(self):
+        self.assertEqual(server.liftover_format(Path("loops.hg19.interact"), "bedpe"), "interact")
+        self.assertEqual(server.liftover_format(Path("loops.hg19.bigInteract"), "bedpe"), "biginteract")
+        self.assertEqual(server.liftover_format(Path("loops.hg19.bedpe"), "bedpe"), "bedpe")
+        (self.root / "loops.hg19.interact").write_text("chr1\t10\t500\tx\t1\t2\t.\t0\tchr1\t10\t20\t.\t.\tchr1\t490\t500\t.\t.\n")
+        with mock.patch.object(server.LIFTOVER, "chain", return_value=Path("hg19ToHg38.over.chain.gz")):
+            status, _, body = self.request("GET", "/api/track?root=test&path=loops.hg19.interact&genome=hg38")
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body)
+        self.assertEqual(payload["track"]["format"], "bedpe")  # still loads as before
+        self.assertIn("interact", payload["build"]["liftover"])
+
+    # ------------------------------------------------------------ unread request bodies close the connection
+
+    def raw_exchange(self, data, wait_for_close=True):
+        import socket
+        connection = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        connection.sendall(data)
+        received = b""
+        try:
+            while True:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    break
+                received += chunk
+                if not wait_for_close and b"\r\n\r\n" in received:
+                    break
+        except OSError:
+            pass
+        connection.close()
+        return received
+
+    def test_unread_request_bodies_close_the_connection(self):
+        smuggled = b"GET /api/workspaces HTTP/1.1\r\nHost: x\r\n\r\n"
+        cookie = self.workspace_cookie.encode()
+        requests = [
+            b"GET /api/health HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(smuggled),
+            b"HEAD /api/health HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(smuggled),
+            b"DELETE /api/profiles/0123456789abcdef0123 HTTP/1.1\r\nHost: x\r\nCookie: " + cookie
+            + b"\r\nContent-Length: %d\r\n\r\n" % len(smuggled),
+            b"OPTIONS /api/health HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(smuggled),
+            b"GET /api/health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
+            # answered early: cross-site (403), a body too large to read (400), unknown path (404)
+            b"POST /api/workspaces/select HTTP/1.1\r\nHost: x\r\nOrigin: http://elsewhere\r\nContent-Length: %d\r\n\r\n" % len(smuggled),
+            b"POST /api/sessions HTTP/1.1\r\nHost: x\r\nCookie: " + cookie + b"\r\nContent-Length: 99999999\r\n\r\n",
+            b"POST /api/nothing HTTP/1.1\r\nHost: x\r\nCookie: " + cookie + b"\r\nContent-Length: %d\r\n\r\n" % len(smuggled),
+        ]
+        for request in requests:
+            body = b"" if b"chunked" in request or b"99999999" in request else smuggled
+            received = self.raw_exchange(request + (b"0\r\n\r\n" + smuggled if b"chunked" in request else body))
+            self.assertEqual(received.count(b"HTTP/1.1 "), 1, request)  # the smuggled request is never answered
+            self.assertIn(b"\r\nConnection: close\r\n", received, request)
+
+    def test_bodies_that_are_read_keep_the_connection_alive(self):
+        cookie = self.workspace_cookie.encode()
+        body = json.dumps({"tracks": []}).encode()
+        # with "Expect: 100-continue" the server reads the body after its interim answer
+        head = (b"POST /api/sessions HTTP/1.1\r\nHost: x\r\nCookie: " + cookie + b"\r\nContent-Type: application/json\r\n"
+                b"Expect: 100-continue\r\nContent-Length: %d\r\n\r\n" % len(body))
+        import socket
+        connection = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        connection.sendall(head)
+        interim = connection.recv(65536)
+        self.assertTrue(interim.startswith(b"HTTP/1.1 100"), interim)
+        self.assertNotIn(b"Connection: close", interim)
+        connection.sendall(body + b"GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n")
+        received = b""
+        while received.count(b"HTTP/1.1 ") < 2:
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            received += chunk
+        connection.close()
+        self.assertIn(b"HTTP/1.1 201", received)
+        self.assertIn(b"HTTP/1.1 200", received)  # the next request on the same connection
+        self.assertNotIn(b"Connection: close", received)
+
 
 class LocalModeServerTests(unittest.TestCase):
     def setUp(self):
