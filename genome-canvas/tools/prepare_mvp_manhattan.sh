@@ -68,12 +68,19 @@ echo "[2/4] Sorting mapped hg38 variants..." >&2
 LC_ALL=C sort --parallel="$threads" -S 2G -T "$work_dir" -k1,1V -k2,2n "$mapped_bed" > "$work_dir/mapped.sorted.hg38.bed"
 
 echo "[3/4] Writing BGZF GWAS table..." >&2
+# The source's beta is the effect of its `ref` column, not of `alt` (its `ref` is not the genome's reference
+# either: 56 % of its SNPs have `alt` = the hg38 base). Evidence: at variants with p < 5e-8 in both MVP and
+# Aragam 2022 (GCST90132314), 11,828 of 11,828 betas agree in sign when MVP's beta is read as the effect of its
+# `ref`, and none when read as the effect of its `alt` (24,778 of 24,778 at p < 1e-5); e.g. SMAD3 rs17293632 is
+# reported ref=T alt=C beta=-0.056, and Aragam gives T beta=-0.058. Genome Canvas reads `beta` as the effect of
+# `alt`, so the source's `ref` (the effect allele) is written as `alt` and its `alt` as `ref`, with beta unchanged.
+# (The served track additionally puts the hg38 base in `ref`, negating beta where that swaps the alleles back.)
 {
   printf 'chromosome\tposition\trsid\tpvalue\tneg_log_pvalue\tref\talt\tbeta\tstderr_beta\talt_allele_freq\thg19_locus\n'
   awk 'BEGIN { FS=OFS="\t"; ln10=2.302585092994046 }
     NF >= 12 {
       p=exp(-($7 + 0) * ln10)
-      printf "%s\t%d\t%s\t%.12g\t%s\t%s\t%s\t%s\t%s\t%s\t%s:%s\n", $1, $2 + 1, $4, p, $7, $5, $6, $8, $9, $10, $11, $12
+      printf "%s\t%d\t%s\t%.12g\t%s\t%s\t%s\t%s\t%s\t%s\t%s:%s\n", $1, $2 + 1, $4, p, $7, $6, $5, $8, $9, $10, $11, $12
     }' "$work_dir/mapped.sorted.hg38.bed"
 } | "${bgzip_command[@]}" > "$temporary_output"
 
