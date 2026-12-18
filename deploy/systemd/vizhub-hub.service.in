@@ -10,6 +10,8 @@ WorkingDirectory=@VIZHUB_DIR@/hub
 ExecStart=@VIZHUB_DIR@/hub/venv/bin/python server.py
 Restart=on-failure
 RestartSec=3
+# the checkout stays go-w (AGENTS.md): files the service writes must not be group-writable
+UMask=0022
 Environment=PYTHONUNBUFFERED=1
 # Omics Canvas sign-in (VIZHUB_SIGN_IN in deploy/site.env): the sessions it checks; empty = no sign-in
 Environment=OMICS_CANVAS_AUTH=@VIZHUB_AUTH_STATE@

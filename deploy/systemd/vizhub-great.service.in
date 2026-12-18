@@ -10,6 +10,8 @@ WorkingDirectory=@VIZHUB_DIR@/great
 ExecStart=/usr/bin/env python3 @VIZHUB_DIR@/great/server.py --host 127.0.0.1 --port @VIZHUB_GREAT_PORT@ --canvas http://127.0.0.1:@VIZHUB_CANVAS_PORT@
 Restart=on-failure
 RestartSec=3
+# the checkout stays go-w (AGENTS.md): files the service writes must not be group-writable
+UMask=0022
 Environment=PYTHONUNBUFFERED=1
 # Omics Canvas sign-in (VIZHUB_SIGN_IN in deploy/site.env): the sessions it checks; empty = no sign-in
 Environment=OMICS_CANVAS_AUTH=@VIZHUB_AUTH_STATE@

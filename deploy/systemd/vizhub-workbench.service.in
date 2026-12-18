@@ -10,6 +10,8 @@ WorkingDirectory=@VIZHUB_DIR@/workbench
 ExecStart=/usr/bin/env python3 @VIZHUB_DIR@/workbench/server.py --host 127.0.0.1 --port @VIZHUB_WORKBENCH_PORT@ --public-url @VIZHUB_PUBLIC_URL@
 Restart=on-failure
 RestartSec=3
+# the checkout stays go-w (AGENTS.md): files the service writes must not be group-writable
+UMask=0022
 # jobs run detached (setsid) in their own process groups: stopping the service never stops them
 KillMode=process
 Environment=PYTHONUNBUFFERED=1

@@ -10,6 +10,8 @@ WorkingDirectory=@VIZHUB_DIR@/auth
 ExecStart=/usr/bin/env python3 @VIZHUB_DIR@/auth/server.py --host 127.0.0.1 --port @VIZHUB_AUTH_PORT@ --state @VIZHUB_DIR@/state/auth
 Restart=on-failure
 RestartSec=3
+# the checkout stays go-w (AGENTS.md): files the service writes must not be group-writable
+UMask=0022
 Environment=PYTHONUNBUFFERED=1
 
 [Install]

@@ -9,6 +9,8 @@ Type=simple
 @VIZHUB_GATEWAY_EXEC@
 Restart=on-failure
 RestartSec=5
+# the checkout stays go-w (AGENTS.md): files the service writes must not be group-writable
+UMask=0022
 PrivateTmp=true
 
 [Install]
