@@ -2,7 +2,8 @@
 set -euo pipefail
 
 if [[ $# -lt 3 || $# -gt 4 ]]; then
-  echo "Usage: $0 SOURCE_SUMSTATS_GZ HG19_TO_HG38_CHAIN OUTPUT_GWAS_GZ [THREADS]" >&2
+  echo "Usage: $0 SOURCE_SUMSTATS HG19_TO_HG38_CHAIN OUTPUT_GWAS_GZ [THREADS]" >&2
+  echo "SOURCE_SUMSTATS may be plain text or gzip/BGZF compressed." >&2
   exit 2
 fi
 
@@ -44,8 +45,12 @@ trap cleanup EXIT INT TERM
 
 mkfifo "$bed_pipe"
 echo "[1/4] Converting MVP rows to hg19 BED and running liftOver..." >&2
+# `gzip -dcf` reads gzip (and BGZF) sources and passes plain text through unchanged.
+# The BED is BED6+ (name = rsid, score 0, strand "+") and liftOver runs with -bedPlus=6: only then does it
+# rewrite the strand column, to "-" where the variant lands on an inverted chain block (with -bedPlus=3 the
+# extra columns are copied as they are and the strand is lost).
 (
-  gzip -dc "$source_file" | awk 'BEGIN { FS=OFS="\t" }
+  gzip -dcf "$source_file" | awk 'BEGIN { FS=OFS="\t" }
     NR == 1 { next }
     NF >= 9 && $2 ~ /^[0-9]+$/ {
       chrom=$1
@@ -53,12 +58,12 @@ echo "[1/4] Converting MVP rows to hg19 BED and running liftOver..." >&2
       else if (chrom == "24") chrom="Y"
       else if (chrom == "25" || chrom == "M") chrom="MT"
       if (chrom !~ /^chr/) chrom="chr" chrom
-      print chrom, $2 - 1, $2, $3, $4, $5, $6, $7, $8, $9, $1, $2
+      print chrom, $2 - 1, $2, $3, 0, "+", $4, $5, $6, $7, $8, $9, $1, $2
     }'
 ) > "$bed_pipe" &
 producer_pid=$!
 
-if ! liftOver -bedPlus=3 -tab "$bed_pipe" "$chain_file" "$mapped_bed" "$unmapped_bed"; then
+if ! liftOver -bedPlus=6 -tab "$bed_pipe" "$chain_file" "$mapped_bed" "$unmapped_bed"; then
   wait "$producer_pid" || true
   exit 1
 fi
@@ -75,12 +80,29 @@ echo "[3/4] Writing BGZF GWAS table..." >&2
 # reported ref=T alt=C beta=-0.056, and Aragam gives T beta=-0.058. Genome Canvas reads `beta` as the effect of
 # `alt`, so the source's `ref` (the effect allele) is written as `alt` and its `alt` as `ref`, with beta unchanged.
 # (The served track additionally puts the hg38 base in `ref`, negating beta where that swaps the alleles back.)
+# Where liftOver put a variant on the minus strand, both alleles are written as their hg38 (reverse) complements;
+# the effect allele is complemented together with its partner, so beta keeps its sign. Alleles that are not plain
+# sequence (".", the source's empty allele of some indels) are left as they are.
+# Minus-strand variants with a multi-base allele get "." for both alleles (left-anchoring them needs the hg38 FASTA).
 {
   printf 'chromosome\tposition\trsid\tpvalue\tneg_log_pvalue\tref\talt\tbeta\tstderr_beta\talt_allele_freq\thg19_locus\n'
-  awk 'BEGIN { FS=OFS="\t"; ln10=2.302585092994046 }
-    NF >= 12 {
-      p=exp(-($7 + 0) * ln10)
-      printf "%s\t%d\t%s\t%.12g\t%s\t%s\t%s\t%s\t%s\t%s\t%s:%s\n", $1, $2 + 1, $4, p, $7, $6, $5, $8, $9, $10, $11, $12
+  awk 'BEGIN {
+      FS=OFS="\t"; ln10=2.302585092994046
+      split("A C G T N a c g t n", base, " "); split("T G C A N t g c a n", complement_of, " ")
+      for (i in base) complement[base[i]]=complement_of[i]
+    }
+    function reverse_complement(allele,    result, i) {
+      if (allele !~ /^[ACGTNacgtn]+$/) return allele
+      result=""
+      for (i = length(allele); i >= 1; i--) result=result complement[substr(allele, i, 1)]
+      return result
+    }
+    NF >= 14 {
+      source_ref=$7; source_alt=$8
+      if ($6 == "-" && (length(source_ref) > 1 || length(source_alt) > 1)) { source_ref="."; source_alt="." }
+      else if ($6 == "-") { source_ref=reverse_complement(source_ref); source_alt=reverse_complement(source_alt) }
+      p=exp(-($9 + 0) * ln10)
+      printf "%s\t%d\t%s\t%.12g\t%s\t%s\t%s\t%s\t%s\t%s\t%s:%s\n", $1, $2 + 1, $4, p, $9, source_alt, source_ref, $10, $11, $12, $13, $14
     }' "$work_dir/mapped.sorted.hg38.bed"
 } | "${bgzip_command[@]}" > "$temporary_output"
 
