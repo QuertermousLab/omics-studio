@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { LD_COLORS } from "../manhattan-style.mjs";
-import { ldClass, locusCompareSVG, locusCompareTSV, niceTicks, packGenes, snpTooltip } from "../locuscompare.mjs";
+import { gwasBeta, ldClass, locusCompareSVG, locusCompareTSV, niceTicks, packGenes, snpTooltip } from "../locuscompare.mjs";
 
 const data = {
   region: { chrom: "chr6", start: 1000, end: 9000 },
@@ -56,6 +56,31 @@ test("the table lists every shared variant and marks the lead", () => {
   const lines = locusCompareTSV(data).trim().split("\n");
   assert.equal(lines.length, 4);
   assert.equal(lines[0].split("\t")[0], "variant");
-  assert.ok(lines[1].endsWith("\t1"));
+  const lead = lines[0].split("\t").indexOf("is_lead");
+  assert.equal(lines[1].split("\t")[lead], "1");
   assert.match(snpTooltip(data, data.snps[2]), /Click: use as the lead SNP/);
+});
+
+test("the GWAS beta is the aligned one, the file's value apart", () => {
+  const snp = (extra) => ({ id: "rs9", rsid: "rs9", pos: 5000, ref: "A", alt: "G", p1: 1e-5, logp1: 5, p2: 1e-3, logp2: 3, beta2: 0.4, r2: null, ...extra });
+  const flipped = snp({ beta1: -0.2, beta1Raw: 0.2, beta1Align: "flipped" });
+  const palindromic = snp({ ref: "A", alt: "T", beta1: 0.3, beta1Raw: 0.3, beta1Align: "ambiguous-strand" });
+  const unknown = snp({ beta1: null, beta1Raw: 0.7, beta1Align: "unknown" });
+  const missing = snp({ beta1: null, beta1Raw: null, beta1Align: "unknown" });
+  assert.deepEqual(gwasBeta(flipped), { value: -0.2, raw: 0.2, align: "flipped" });
+  assert.deepEqual(gwasBeta(unknown), { value: null, raw: 0.7, align: "unknown" });
+  assert.deepEqual(gwasBeta({ beta1: 0.5 }), { value: null, raw: 0.5, align: "unknown" });  // a server without beta1Align
+  const d = { ...data, snps: [flipped, palindromic, unknown, missing] };
+  assert.match(snpTooltip(d, flipped), /CAD: P 1\.00e-5 · β -0\.200 \(effect of G\)<br>/);
+  assert.match(snpTooltip(d, palindromic), /β 0\.300 \(effect of T, A\/T SNP: strand assumed forward\)/);
+  assert.match(snpTooltip(d, unknown), /β in file 0\.700 \(effect allele unknown\)/);
+  assert.match(snpTooltip(d, missing), /CAD: P 1\.00e-5<br>/);
+  assert.match(snpTooltip(d, snp({ alt: "GATTACAGATTACA", beta1: 0.1, beta1Raw: 0.1, beta1Align: "same" })), /effect of GATTACA…\)/);
+  const lines = locusCompareTSV(d).trim().split("\n").map((l) => l.split("\t"));
+  assert.deepEqual(lines[0].slice(-3), ["is_lead", "gwas_beta_in_file", "gwas_beta_alignment"]);
+  assert.equal(lines[0][8], "gwas_beta");
+  assert.deepEqual([lines[1][8], lines[1][15], lines[1][16]], ["-0.2", "0.2", "flipped"]);
+  assert.deepEqual([lines[2][8], lines[2][16]], ["0.3", "ambiguous-strand"]);
+  assert.deepEqual([lines[3][8], lines[3][15], lines[3][16]], ["", "0.7", "unknown"]);
+  assert.deepEqual([lines[4][8], lines[4][15], lines[4][16]], ["", "", "unknown"]);
 });

@@ -156,19 +156,43 @@ export function locusCompareSVG(data, options = {}) {
   return { svg, points, width: W, height: H };
 }
 
+/** A variant's GWAS beta: `value` as the effect of the eQTL's alt allele (null when that is unknown), `raw` the file's
+ * value, `align` "same" / "flipped" / "ambiguous-strand" / "unknown" (the server's beta1, beta1Raw, beta1Align). Data
+ * from a server without beta1Align carries the file's value only: unknown. */
+export function gwasBeta(s) {
+  const known = ["same", "flipped", "ambiguous-strand"].includes(s.beta1Align);
+  const raw = s.beta1Align === undefined ? s.beta1 : s.beta1Raw;
+  return { value: known ? s.beta1 ?? null : null, raw: raw ?? null, align: known && s.beta1 != null ? s.beta1Align : "unknown" };
+}
+
 /** Tab-separated merged data, for the "Table" download. */
 export function locusCompareTSV(data) {
   const head = ["variant", "rsid", "chrom", "position", "ref", "alt", "gwas_p", "gwas_neg_log10_p", "gwas_beta", "eqtl_gene", "eqtl_p",
-    "eqtl_neg_log10_p", "eqtl_beta", "ld_r2", "is_lead"];
-  const rows = (data.snps || []).map((s) => [s.id, s.rsid, data.region.chrom, s.pos, s.ref, s.alt, s.p1 ?? "", s.logp1, s.beta1 ?? "",
-    data.eqtl.symbol, s.p2, s.logp2, s.beta2 ?? "", s.r2 ?? "", s.id === data.lead ? 1 : 0].join("\t"));
+    "eqtl_neg_log10_p", "eqtl_beta", "ld_r2", "is_lead", "gwas_beta_in_file", "gwas_beta_alignment"];
+  const rows = (data.snps || []).map((s) => {
+    const beta = gwasBeta(s);
+    return [s.id, s.rsid, data.region.chrom, s.pos, s.ref, s.alt, s.p1 ?? "", s.logp1, beta.value ?? "",
+      data.eqtl.symbol, s.p2, s.logp2, s.beta2 ?? "", s.r2 ?? "", s.id === data.lead ? 1 : 0, beta.raw ?? "", beta.align].join("\t");
+  });
   return [head.join("\t"), ...rows].join("\n") + "\n";
+}
+
+const shortAllele = (a) => { const text = String(a ?? ""); return text.length > 8 ? `${text.slice(0, 7)}…` : text; };
+
+/** The GWAS beta in the popup: aligned to the eQTL's alt, or the file's value marked as not aligned. */
+function gwasBetaText(s) {
+  const beta = gwasBeta(s);
+  if (beta.value != null) {
+    const note = beta.align === "ambiguous-strand" ? `, ${esc(shortAllele(s.ref))}/${esc(shortAllele(s.alt))} SNP: strand assumed forward` : "";
+    return ` · β ${(+beta.value).toFixed(3)} (effect of ${esc(shortAllele(s.alt))}${note})`;
+  }
+  return beta.raw != null ? ` · β in file ${(+beta.raw).toFixed(3)} (effect allele unknown)` : "";
 }
 
 export function snpTooltip(data, s) {
   const lead = s.id === data.lead;
   return `<b>${esc(s.rsid || s.id)}</b>${lead ? " · lead" : ""}<br>${esc(data.region.chrom)}:${s.pos.toLocaleString()} ${esc(s.ref)}/${esc(s.alt)}`
-    + `<br>${esc(data.gwas.label)}: P ${fmtP(s.p1)}${s.beta1 != null ? ` · β ${(+s.beta1).toFixed(3)}` : ""}`
+    + `<br>${esc(data.gwas.label)}: P ${fmtP(s.p1)}${gwasBetaText(s)}`
     + `<br>${esc(data.eqtl.symbol)} eQTL: P ${fmtP(s.p2)}${s.beta2 != null ? ` · β ${(+s.beta2).toFixed(3)}` : ""}`
     + `<br>r² ${Number.isFinite(s.r2) ? s.r2.toFixed(2) : "—"}${lead ? "" : "<br><small>Click: use as the lead SNP</small>"}`;
 }

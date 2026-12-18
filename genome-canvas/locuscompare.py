@@ -6,7 +6,8 @@
   beta, se, rsid): GTEx v8 from the eQTL Catalogue (all tested pairs, `tools/fetch_gtex_eqtl.py`; tissues not
   downloaded are read remotely with tabix, one query at a time) or GTEx parquet files converted by
   `tools/gtex_parquet_to_eqtl.py` (v10 / v11 significant pairs only).
-- Variants are matched by hg38 position and alleles (either strand), else by rsid.
+- Variants are matched by hg38 position and alleles (either strand), else by rsid. The GWAS beta is turned into the
+  effect of the eQTL's alt allele (`orient_beta`); when that cannot be told it is kept only as the file's value.
 - The lead SNP is LocusCompare's: the smallest sum of the two p-values (the largest sum of -log10 p when p-values
   underflow), or the one the user picks.
 - LD: r² with the lead in a 1000 Genomes phase 3 population (PLINK2 on the `ldReferenceHg19` panel, matched by
@@ -153,6 +154,36 @@ def allele_keys(ref, alt):
     first = "/".join(sorted((ref, alt)))
     second = "/".join(sorted((ref.translate(COMPLEMENT), alt.translate(COMPLEMENT))))
     return (first,) if first == second else (first, second)
+
+
+def orient_beta(beta, gwas_ref, gwas_alt, eqtl_ref, eqtl_alt):
+    """(the GWAS beta as the effect of the eQTL's alt allele or None, how it was oriented).
+
+    The GWAS beta is the effect of its alt (effect) allele. States: "same" (the same alleles in the same order),
+    "flipped" (swapped: negated), "ambiguous-strand" (an A/T or C/G SNP, read as forward strand: hg38 forward-strand
+    files are expected), "unknown" (no beta, no GWAS alleles, or alleles that do not match: the value is not shown as
+    aligned). The other strand is tried only for single-base alleles and only when the forward strand does not match;
+    multi-base alleles (indels) must match as written.
+    """
+    if beta is None:
+        return None, "unknown"
+    gr, ga = str(gwas_ref or "").strip().upper(), str(gwas_alt or "").strip().upper()
+    er, ea = str(eqtl_ref or "").strip().upper(), str(eqtl_alt or "").strip().upper()
+    if not gr or not ga or not er or not ea or "." in (gr, ga, er, ea) or gr == ga or er == ea:
+        return None, "unknown"
+    snp = all(len(a) == 1 and a in "ACGT" for a in (gr, ga, er, ea))
+    ambiguous = snp and ga == gr.translate(COMPLEMENT)  # A/T, C/G: both strands read the same
+    if (gr, ga) == (er, ea):
+        return beta, "ambiguous-strand" if ambiguous else "same"
+    if (ga, gr) == (er, ea):
+        return 0.0 - beta, "ambiguous-strand" if ambiguous else "flipped"  # 0.0 - beta: no -0.0
+    if snp:
+        cr, ca = gr.translate(COMPLEMENT), ga.translate(COMPLEMENT)
+        if (cr, ca) == (er, ea):
+            return beta, "same"
+        if (ca, cr) == (er, ea):
+            return 0.0 - beta, "flipped"
+    return None, "unknown"
 
 
 def read_header(path):
@@ -595,8 +626,12 @@ class LocusCompare:
                 continue
             seen.add(ident)
             rsid = g["rsid"] or e[5]
+            # beta1: the GWAS beta as the effect of the eQTL's alt (None when that cannot be told); beta1Raw: the file's
+            # value; beta1Align: how it was oriented (orient_beta)
+            beta1, align = orient_beta(g["beta"], g["ref"], g["alt"], e[1], e[2])
             merged.append({"id": rsid or "{}:{}:{}:{}".format(chrom, e[0], e[1], e[2]), "rsid": rsid,
-                           "pos": e[0], "ref": e[1], "alt": e[2], "p1": g["p"], "logp1": round(g["logp"], 4), "beta1": g["beta"],
+                           "pos": e[0], "ref": e[1], "alt": e[2], "p1": g["p"], "logp1": round(g["logp"], 4), "beta1": beta1,
+                           "beta1Raw": g["beta"], "beta1Align": align,
                            "p2": e[3], "logp2": round(neg_log10(e[3]), 4), "beta2": e[4],
                            "sr2": g.get("sr2"), "sref": g.get("sref", "")})
         merged.sort(key=lambda m: m["pos"])

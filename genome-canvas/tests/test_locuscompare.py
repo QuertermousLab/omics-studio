@@ -167,6 +167,88 @@ class LocusCompareTest(unittest.TestCase):
         self.assertEqual(len(keys), 49)
         self.assertIn("artery_coronary", keys)
 
+    def test_gwas_beta_follows_the_eqtl_alt_allele_in_compare(self):
+        # the setUp study: 1000 A/G = eQTL A/G (same), 2000 C/T = eQTL G/A on the other strand (complement, same)
+        result = self.lc.compare(self.gwas, "Study", "chr6", 1, 10000, population="study", gene="GENE1")
+        by_pos = {s["pos"]: s for s in result["snps"]}
+        self.assertEqual((by_pos[1000]["beta1"], by_pos[1000]["beta1Raw"], by_pos[1000]["beta1Align"]), (0.1, 0.1, "same"))
+        self.assertEqual((by_pos[2000]["beta1"], by_pos[2000]["beta1Align"]), (0.05, "same"))
+        self.assertEqual((by_pos[3000]["beta1"], by_pos[3000]["beta1Align"]), (-0.01, "same"))
+        self.assertEqual({s["pos"]: s["beta2"] for s in result["snps"]}, {1000: 0.5, 2000: 0.3, 3000: 0.1})  # unchanged
+
+    def test_alleles_from_a_variant_id_orient_the_beta(self):
+        # no allele columns: chr:pos:ref:alt ids give them; a file with neither leaves the beta unaligned
+        gwas = Path(self.tmp.name) / "ids.hg38.gwas.gz"
+        write_tabix(gwas, ["chromosome", "position", "variant_id", "pvalue", "beta"],
+                    [("chr6", 1000, "6:1000:G:A", 1e-10, 0.2),       # eQTL A/G: swapped
+                     ("chr6", 2000, "chr6_2000_G_A", 1e-6, 0.4),     # eQTL G/A: same
+                     ("chr6", 3000, "rs3", 1e-3, 0.3)], 1, 2)        # an rsid: no alleles
+        result = self.lc.compare(gwas, "Ids", "chr6", 1, 10000, population="study", gene="GENE1")
+        by_pos = {s["pos"]: s for s in result["snps"]}
+        self.assertEqual((by_pos[1000]["beta1"], by_pos[1000]["beta1Raw"], by_pos[1000]["beta1Align"]), (-0.2, 0.2, "flipped"))
+        self.assertEqual((by_pos[2000]["beta1"], by_pos[2000]["beta1Align"]), (0.4, "same"))
+        self.assertEqual((by_pos[3000]["beta1"], by_pos[3000]["beta1Raw"], by_pos[3000]["beta1Align"]), (None, 0.3, "unknown"))
+        self.assertEqual(by_pos[3000]["logp1"], 3.0)  # matched by rsid as before
+
+
+class OrientBetaTest(unittest.TestCase):
+    """The GWAS beta as the effect of the eQTL's alt allele (no files needed)."""
+
+    def orient(self, gwas_ref, gwas_alt, eqtl_ref, eqtl_alt, beta=0.25):
+        return locuscompare.orient_beta(beta, gwas_ref, gwas_alt, eqtl_ref, eqtl_alt)
+
+    def test_same_and_swapped_alleles(self):
+        self.assertEqual(self.orient("A", "G", "A", "G"), (0.25, "same"))
+        self.assertEqual(self.orient("G", "A", "A", "G"), (-0.25, "flipped"))
+        self.assertEqual(self.orient("g", "a", "A", "G"), (-0.25, "flipped"))  # case does not matter
+
+    def test_the_other_strand(self):
+        self.assertEqual(self.orient("T", "C", "A", "G"), (0.25, "same"))     # complement
+        self.assertEqual(self.orient("C", "T", "A", "G"), (-0.25, "flipped"))  # complement, swapped
+
+    def test_palindromic_snps_are_read_as_forward_strand(self):
+        self.assertEqual(self.orient("A", "T", "A", "T"), (0.25, "ambiguous-strand"))
+        self.assertEqual(self.orient("T", "A", "A", "T"), (-0.25, "ambiguous-strand"))
+        self.assertEqual(self.orient("C", "G", "C", "G"), (0.25, "ambiguous-strand"))
+        self.assertEqual(self.orient("G", "C", "C", "G"), (-0.25, "ambiguous-strand"))
+
+    def test_indels_match_as_written(self):
+        self.assertEqual(self.orient("A", "AT", "A", "AT"), (0.25, "same"))
+        self.assertEqual(self.orient("AT", "A", "A", "AT"), (-0.25, "flipped"))
+        self.assertEqual(self.orient("T", "TA", "A", "AT"), (None, "unknown"))  # no strand guessing for indels
+
+    def test_unknown_orientation(self):
+        self.assertEqual(self.orient("A", "C", "A", "G"), (None, "unknown"))  # another allele (an rsid-only match)
+        self.assertEqual(self.orient("", "", "A", "G"), (None, "unknown"))    # no GWAS alleles
+        self.assertEqual(self.orient(".", "G", "A", "G"), (None, "unknown"))
+        self.assertEqual(self.orient("A", "G", "A", "G", beta=None), (None, "unknown"))  # no beta
+        flipped_zero = self.orient("G", "A", "A", "G", beta=0.0)
+        self.assertEqual(flipped_zero, (0.0, "flipped"))
+        self.assertEqual(str(flipped_zero[0]), "0.0")  # not -0.0
+
+    def test_merge_fields(self):
+        lc = locuscompare.LocusCompare({"locusCompare": {"eqtl": []}}, "/nonexistent", "/nonexistent/state")
+        row = lambda pos, ref, alt, rsid="", beta=0.25: {"pos": pos, "ref": ref, "alt": alt, "rsid": rsid, "p": 1e-5,
+                                                         "logp": 5.0, "beta": beta}
+        gwas = [row(100, "A", "G"), row(200, "G", "A"), row(300, "T", "C"), row(400, "C", "T"), row(500, "A", "T"),
+                row(600, "G", "C"), row(700, "A", "AT"), row(800, "AT", "A"), row(900, "A", "C", "rs9"),
+                row(1000, "", "", "rs10"), row(1100, "A", "G", beta=None), row(1200, "C", "G", "rs12")]
+        eqtl = [(100, "A", "G", 1e-3, 0.5, ""), (200, "A", "G", 1e-3, 0.5, ""), (300, "A", "G", 1e-3, 0.5, ""),
+                (400, "A", "G", 1e-3, 0.5, ""), (500, "A", "T", 1e-3, 0.5, ""), (600, "C", "G", 1e-3, 0.5, ""),
+                (700, "A", "AT", 1e-3, 0.5, ""), (800, "A", "AT", 1e-3, 0.5, ""),
+                (950, "A", "G", 1e-3, 0.5, "rs9"),     # the GWAS has rs9 elsewhere with other alleles
+                (1050, "C", "T", 1e-3, 0.5, "rs10"),
+                (1100, "A", "G", 1e-3, 0.5, ""),
+                (1250, "G", "C", 1e-3, 0.5, "rs12")]   # rsid match, palindromic, swapped
+        merged = {m["pos"]: m for m in lc.merge(gwas, eqtl, "6")}
+        got = {pos: (m["beta1"], m["beta1Raw"], m["beta1Align"]) for pos, m in merged.items()}
+        self.assertEqual(got, {
+            100: (0.25, 0.25, "same"), 200: (-0.25, 0.25, "flipped"), 300: (0.25, 0.25, "same"),
+            400: (-0.25, 0.25, "flipped"), 500: (0.25, 0.25, "ambiguous-strand"), 600: (-0.25, 0.25, "ambiguous-strand"),
+            700: (0.25, 0.25, "same"), 800: (-0.25, 0.25, "flipped"), 950: (None, 0.25, "unknown"),
+            1050: (None, 0.25, "unknown"), 1100: (None, None, "unknown"), 1250: (-0.25, 0.25, "ambiguous-strand")})
+        self.assertTrue(all(m["beta2"] == 0.5 and m["p1"] == 1e-5 for m in merged.values()))
+
 
 @unittest.skipUnless(HAVE_TABIX and pa is not None, "needs tabix, bgzip and pyarrow")
 class GtexV10ParquetTest(unittest.TestCase):
