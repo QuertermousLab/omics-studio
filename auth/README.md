@@ -59,9 +59,17 @@ failed attempts appear in `/var/log/auth.log`. The admin page shows which check 
 
 - **Access passwords**: name, password (typed or generated; shown once, stored as a PBKDF2 hash), valid until,
   note; disable, re-enable, change the expiry, delete. The table shows the last use, uses and people signed in.
+- **THOR accounts**: every account of the machine that is not a system account (`getpwall`, uid from `minUid`), its last
+  sign-in and open sessions, and a switch **May sign in**. It is a block list (`disabledAccounts`): new accounts may sign
+  in. Switching one off ends its sessions at once (the backends notice within 15 s) and answers later attempts exactly
+  as a wrong password; the log says why. Administrators' accounts cannot be switched off, nor a switched-off account
+  made an administrator. An account whose login is disabled on THOR (shell `nologin` or `false`), an administrator's
+  too, cannot sign in either, its open sessions end within about a minute, and its switch is locked.
+  API: `GET /admin/api/accounts?q=`, `POST /admin/api/accounts/<account>` `{"disabled": true}`.
 - **Signed-in sessions**: who, how, from where, browser, since, last use, until; sign any other session out.
 - **Settings**: administrators, keep-me-signed-in days, idle hours, lockout attempts and minutes, the lowest uid that
-  may sign in (1000: no system accounts), an optional list of the only accounts allowed.
+  may sign in (1000: no system accounts), an optional allowed list (`allowedAccounts`: when filled in, only these
+  accounts, less the switched-off ones; it does not end sessions that are open).
 - **Sign-in log**: the last 300 attempts (kept 180 days).
 - **GREAT**: GREAT's request limits and its stored results (`great/README.md`).
 - **Servers**, **Workbench**: the lab servers' load and list, Omics Workbench's settings (`workbench/README.md`).

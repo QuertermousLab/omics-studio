@@ -40,7 +40,7 @@ const SIGNIN_HELP = {
   lockoutAttempts: ["Failed sign-ins before a lockout", "per address and per account"],
   lockoutMinutes: ["Lockout window and length (minutes)", ""],
   minUid: ["Lowest account uid that may sign in", "system accounts are below 1000"],
-  allowedAccounts: ["Only these THOR accounts", "empty: every account"],
+  allowedAccounts: ["Allowed list: only these THOR accounts", "normally empty: use the switches under THOR accounts. If filled in, no other account can sign in"],
 };
 
 async function loadSignin() {
@@ -53,6 +53,69 @@ async function loadSignin() {
   renderSessions(data.sessions, data.me.session);
   renderLog(data.log);
   renderSettings(data.settings);
+  await loadAccounts();
+}
+
+// THOR accounts: who may sign in. The server lists 1000 at most; when there are more, it does the filtering.
+let accounts = { accounts: [], total: 0 };
+let accountsPartial = false;
+let accountsBy = "user";
+let accountsAsked = 0;
+
+async function loadAccounts() {
+  const asked = ++accountsAsked;
+  const text = accountsPartial ? $("#ad-accounts-filter").value.trim() : "";
+  try {
+    const data = await call(`/admin/api/accounts?q=${encodeURIComponent(text)}`);
+    if (asked !== accountsAsked) return;  // a later question is under way
+    accounts = data;
+    accountsPartial ||= data.total > data.accounts.length;
+    renderAccounts();
+  } catch (error) { $("#ad-accounts-message").textContent = error.message; }
+}
+
+function renderAccounts() {
+  const text = $("#ad-accounts-filter").value.trim().toLowerCase();
+  const group = (a) => (a.missing ? 2 : a.login ? 0 : 1);
+  const shown = accounts.accounts.filter((a) => `${a.user} ${a.name}`.toLowerCase().includes(text))
+    .sort((a, b) => group(a) - group(b) || (accountsBy === "last" ? (b.last || 0) - (a.last || 0) : 0) || a.user.localeCompare(b.user));
+  const off = accounts.accounts.filter((a) => a.disabled).length;
+  $("#ad-allowed-note").hidden = !accounts.allowedList;
+  $("#ad-accounts-count").textContent = accounts.total > accounts.accounts.length
+    ? `${number(accounts.accounts.length)} of ${number(accounts.total)} accounts: filter to find the others`
+    : `${text ? `${number(shown.length)} of ` : ""}${number(accounts.accounts.length)} account${accounts.accounts.length === 1 ? "" : "s"}${off ? `, ${number(off)} switched off` : ""}`;
+  const tag = (label, kind = "tag", title = "") => ` <span class="ad-state ${kind}"${title ? ` title="${title}"` : ""}>${label}</span>`;
+  const head = (key, label, order) => `<th aria-sort="${accountsBy === key ? order : "none"}"><button type="button" data-sort="${key}" title="Sort by ${label.toLowerCase()}">${label}</button></th>`;
+  const focused = document.activeElement?.dataset?.account;
+  $("#ad-accounts").innerHTML = `<thead><tr>${head("user", "Account", "ascending")}${head("last", "Last sign-in", "descending")}<th class="num">Signed in now</th><th>May sign in</th></tr></thead><tbody>
+    ${shown.map((a) => `<tr${group(a) ? ' class="ad-dim"' : ""}><td><b>${esc(a.user)}</b> <span class="ad-muted">${esc(a.name)}</span>${a.admin ? tag("administrator", "admin") : ""}${a.disabled ? tag("switched off", "disabled") : ""}
+      ${a.allowed ? "" : tag("not on the allowed list")}${a.login ? "" : tag("login disabled on THOR", "tag", "Its login shell is nologin or false")}${a.missing ? tag("no longer on THOR") : ""}</td>
+      <td>${a.last ? `${day(a.last)} <span class="ad-time">${new Date(a.last * 1000).toLocaleTimeString()}</span>` : '<span class="ad-muted">never</span>'}</td><td class="num">${a.sessions || ""}</td>
+      <td><input type="checkbox" role="switch" class="ad-switch" data-account="${esc(a.user)}" aria-label="${esc(a.user)} may sign in" ${a.login && a.allowed && !a.disabled ? "checked" : ""}
+        ${!a.login ? 'disabled title="Login disabled on THOR (its login shell is nologin or false): it cannot sign in here until THOR lets it log in again"' : !a.allowed ? 'disabled title="Not on the allowed list (Settings)"' : a.admin ? 'disabled title="An administrator: take the account off the administrators (Settings) first"' : ""}></td></tr>`).join("")
+      || `<tr><td colspan="4" class="ad-muted">${text ? "No account matches the filter." : "THOR lists no accounts."}</td></tr>`}</tbody>`;
+  for (const button of $$("#ad-accounts [data-sort]")) button.addEventListener("click", () => {
+    accountsBy = button.dataset.sort;
+    renderAccounts();
+    $(`#ad-accounts [data-sort="${accountsBy}"]`).focus();
+  });
+  for (const box of $$("#ad-accounts [data-account]")) {
+    box.addEventListener("change", () => switchAccount(box));
+    if (box.dataset.account === focused) box.focus();
+  }
+}
+
+async function switchAccount(box) {
+  const user = box.dataset.account;
+  const disabled = !box.checked;
+  const open = (n) => (n ? `${n} open session${n === 1 ? "" : "s"}` : "no open session");
+  const now = accounts.accounts.find((a) => a.user === user)?.sessions;
+  if (disabled && !confirm(`Switch off sign-in for ${user}? ${now ? `This ends ${open(now)}.` : "The account has no open session."}`)) { box.checked = true; return; }
+  try {
+    const result = await call(`/admin/api/accounts/${encodeURIComponent(user)}`, { method: "POST", body: JSON.stringify({ disabled }) });
+    $("#ad-accounts-message").textContent = disabled ? `${user} can no longer sign in (${open(result.ended)}${result.ended ? " ended" : ""}).` : `${user} may sign in again.`;
+    await loadSignin();
+  } catch (error) { box.checked = disabled; alert(error.message); }
 }
 
 function renderPasswords(passwords) {
@@ -110,7 +173,7 @@ function settingsValues(container) {
   return changes;
 }
 
-function renderSettings(settings) {
+function renderSettings({ disabledAccounts, ...settings }) {  // the disabled accounts have their own card
   settingsFields($("#ad-settings-fields"), settings, SIGNIN_HELP);
 }
 
@@ -258,11 +321,16 @@ $("#ad-new-password").addEventListener("submit", async (event) => {
     await loadSignin();
   } catch (error) { alert(error.message); }
 });
+$("#ad-accounts-filter").addEventListener("input", () => {
+  if (accountsPartial) void loadAccounts();
+  else renderAccounts();
+});
 $("#ad-settings").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     const result = await call("/admin/api/settings", { method: "POST", body: JSON.stringify(settingsValues($("#ad-settings-fields"))) });
     renderSettings(result.settings);
+    await loadAccounts();  // shows the administrators and the allowed list
     $("#ad-settings-message").textContent = `Saved ${new Date().toLocaleTimeString()}`;
   } catch (error) { $("#ad-settings-message").textContent = error.message; }
 });

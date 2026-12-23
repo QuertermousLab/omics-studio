@@ -192,6 +192,7 @@ async function loadWorkbench() {
   const s = await call("/workbench/api/settings");
   const f = $("#wb-settings");
   f.wrappers.value = s.wrappers || "";
+  f.cellranger.value = s.cellranger || "";
   f.setup.value = s.setup || "";
   f.method.value = s.mail.method || "sendmail";
   f.from.value = s.mail.from || "";
@@ -259,7 +260,7 @@ export function initServers({ onSelect }) {
     }
     try {
       await call("/workbench/api/settings", { method: "POST", body: JSON.stringify({
-        wrappers: f.wrappers.value.trim(), setup: f.setup.value, buckets,
+        wrappers: f.wrappers.value.trim(), cellranger: f.cellranger.value.trim(), setup: f.setup.value, buckets,
         mail: { method: f.method.value, from: f.from.value.trim(), host: f.host.value.trim(), port: Number(f.port.value) || 25, starttls: f.starttls.checked,
           user: f.user.value.trim(), password: f.password.value && f.password.value !== "(set)" ? await seal(f.password.value) : f.password.value,
           server: f.server.value.trim() } }) });

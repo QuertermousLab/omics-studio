@@ -47,6 +47,17 @@
         <div class="ad-table-wrap"><table class="ad-table" id="ad-passwords"></table></div>
       </div>
       <div class="ad-card">
+        <h2>THOR accounts</h2>
+        <p>Every THOR account may sign in with its own password unless you switch it off here, also accounts created later. Switching one off signs it out everywhere within 15 seconds;
+          switched on again, it has to sign in anew. This is about this website only: logging in to THOR itself does not change.
+          Accounts whose <b>login is disabled on THOR</b> cannot sign in here either, administrators included: they are listed last, with their switch locked.</p>
+        <p id="ad-allowed-note" class="ad-note" hidden>The allowed list (Settings, below) is filled in: accounts <b>not on the allowed list</b> cannot sign in, whatever is set here
+          (sessions they already have go on until you sign them out below). Empty that list to choose with the switches alone.</p>
+        <div class="ad-actions"><input type="search" class="ad-filter" id="ad-accounts-filter" placeholder="Filter by account or name" aria-label="Filter THOR accounts" autocomplete="off" spellcheck="false">
+          <span class="ad-message" id="ad-accounts-count"></span><span class="ad-message" id="ad-accounts-message" role="status"></span></div>
+        <div class="ad-table-wrap"><table class="ad-table ad-accounts" id="ad-accounts"></table></div>
+      </div>
+      <div class="ad-card">
         <h2>Signed-in sessions</h2>
         <p>Everyone signed in now, by THOR account or access password. Signing a session out takes effect within 15 seconds.</p>
         <div class="ad-table-wrap"><table class="ad-table" id="ad-sessions"></table></div>
@@ -113,6 +124,7 @@
         <p>Settings of the analysis pages (<a href="/workbench/">/workbench/</a>): where the lab's pipeline scripts are, environment lines for every job, how job e-mails are sent, and s3 buckets.</p>
         <form id="wb-settings" class="sv-form">
           <label>Pipelines-Wrappers folder <input type="text" name="wrappers" size="60"></label>
+          <label>Cell Ranger folder (its 10x index names, SI-…, for BCL to FASTQ) <input type="text" name="cellranger" size="60" placeholder="the cellranger on the service's PATH"></label>
           <label>Environment lines run before every job (after the account's ~/.bashrc) <textarea name="setup" rows="3" cols="60" placeholder="e.g. export PATH=/usr/local/bin:$PATH"></textarea></label>
           <fieldset><legend>E-mail when a job ends</legend>
             <label>Send with <select name="method"><option value="sendmail">sendmail on THOR</option><option value="smtp">an SMTP server</option><option value="ssh">sendmail on another server</option></select></label>

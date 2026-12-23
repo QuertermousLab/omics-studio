@@ -39,6 +39,8 @@ STATIC = {
     "auth.css": "text/css; charset=utf-8", "base.css": "text/css; charset=utf-8", "favicon.svg": "image/svg+xml",
 }
 NONCE_SECONDS = 300
+LOGIN_CHECK_SECONDS = 60  # how often sessions of accounts whose login was disabled on THOR are looked for
+ACCOUNTS_MAX = 1000  # accounts listed at once in the admin page (a directory may have many more: ?q= finds them)
 WORKSPACE_COOKIE = "genome_canvas_workspace"  # Genome Canvas's selected workspace (server.py), shared by hub and GREAT
 
 
@@ -262,8 +264,12 @@ class AuthHandler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "Too many failed sign-ins: try again in {} minutes".format(
                     (wait + 59) // 60)}, 429, {"Retry-After": str(wait)})
             reason = verify.account_allowed(user, settings)
-            ok = not reason and bool(password) and verify.check_password(user, password, self.store.state_dir,
-                                                                          self.server.verifier())
+            attempt = password
+            hidden = reason in (verify.DISABLED, verify.NO_LOGIN)
+            if hidden:  # checked like any other, but with a wrong password whatever was typed:
+                attempt = secrets.token_urlsafe(len(password))[:len(password)]  # the answer and its time tell nothing
+            ok = (bool(password) and (hidden or not reason)
+                  and verify.check_password(user, attempt, self.store.state_dir, self.server.verifier()) and not reason)
             if not ok:
                 self.store.log(ip, user, "account", False, reason or "wrong password")
                 time.sleep(1)
@@ -312,9 +318,32 @@ class AuthHandler(BaseHTTPRequestHandler):
                             "log": self.store.recent_log()})
         elif route == "settings" and method == "POST":
             changes = self.read_json()
-            if "admins" in changes and record["user"] not in (changes["admins"] or [record["user"]]):
-                raise ValueError("Keep your own account in the administrators, or you lock yourself out")
+            if "admins" in changes:
+                admins = changes["admins"] or [sessions.default_admin()]
+                if record["user"] not in admins:
+                    raise ValueError("Keep your own account in the administrators, or you lock yourself out")
+                known = self.store.settings()["admins"]  # one disabled since does not block saving the other settings
+                barred = [str(user) for user in admins if user not in known and verify.login_disabled(user)]
+                if barred:
+                    raise ValueError("{} may not sign in: {}".format(", ".join(barred), verify.NO_LOGIN))
             self.send_json({"settings": self.store.update_settings(changes)})
+        elif route == "accounts" and method == "GET":
+            self.send_json(self.accounts(query.get("q", [""])[0]))
+        elif route and route.startswith("accounts/") and method == "POST":
+            user, disabled = route.split("/", 1)[1], self.read_json().get("disabled")
+            if not isinstance(disabled, bool):
+                raise ValueError("Send disabled: true or false")
+            if disabled and user == record["user"]:
+                raise ValueError("That is your own account: you would lock yourself out")
+            settings = self.store.settings()
+            reason = verify.account_allowed(user, dict(settings, allowedAccounts=[], disabledAccounts=[]))
+            if reason and (disabled or reason == verify.NO_LOGIN  # locked both ways; a deleted one can be switched on
+                           or user not in settings["disabledAccounts"]):
+                raise ValueError("This account cannot be changed: {}".format(reason))
+            ended = self.store.set_account_disabled(user, disabled)
+            sys.stderr.write("admin {}: switched THOR account {} {} ({} sessions ended)\n".format(
+                record["user"], user, "off" if disabled else "on", ended))
+            self.send_json({"user": user, "disabled": disabled, "ended": ended})
         elif route == "passwords" and method == "POST":
             payload = self.read_json()
             password = payload.get("password") or "-".join(secrets.token_hex(2) for _ in range(4))
@@ -348,6 +377,20 @@ class AuthHandler(BaseHTTPRequestHandler):
         else:
             self.send_json({"error": "Not found"}, 404)
 
+    def accounts(self, text=""):
+        """The THOR accounts table: who may sign in and who does (at most ACCOUNTS_MAX, the ones in use first)."""
+        self.server.end_disabled_logins()
+        settings, activity = self.store.settings(), self.store.account_activity()
+        found = verify.accounts(settings)
+        for user in settings["disabledAccounts"]:  # deleted on this machine since: listed, to be switched on again
+            found.setdefault(user, {"name": "", "uid": None, "login": True, "missing": True})
+        rows = [dict(entry, user=user, admin=user in settings["admins"], disabled=user in settings["disabledAccounts"],
+                     allowed=not settings["allowedAccounts"] or user in settings["allowedAccounts"],
+                     **activity.get(user, {"last": None, "sessions": 0}))
+                for user, entry in found.items() if text.lower() in "{} {}".format(user, entry["name"]).lower()]
+        rows.sort(key=lambda r: (not (r["disabled"] or r["last"]), r["user"]))
+        return {"accounts": rows[:ACCOUNTS_MAX], "total": len(rows), "allowedList": bool(settings["allowedAccounts"])}
+
 
 class AuthServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -361,7 +404,28 @@ class AuthServer(ThreadingHTTPServer):
         self.nonces = {}
         self.nonce_lock = threading.Lock()
         self._verifier = (0, None)
+        self.closed = threading.Event()
         super().__init__(address, AuthHandler)
+
+    def serve_forever(self, *args, **kwargs):
+        threading.Thread(target=self.watch_logins, daemon=True).start()
+        super().serve_forever(*args, **kwargs)
+
+    def server_close(self):
+        self.closed.set()
+        super().server_close()
+
+    def watch_logins(self):
+        while not self.closed.wait(LOGIN_CHECK_SECONDS):
+            try:
+                self.end_disabled_logins()
+            except Exception as exc:  # a busy database: the next round does it
+                sys.stderr.write("auth: checking for disabled logins failed: {}\n".format(exc))
+
+    def end_disabled_logins(self):
+        """End the sessions of accounts whose login was disabled on THOR after they signed in, administrators' too."""
+        for user, ended in self.store.end_account_sessions(verify.login_disabled).items():
+            sys.stderr.write("auth: {} of {}: {} sessions ended\n".format(verify.NO_LOGIN, user, ended))
 
     def new_nonce(self):
         nonce = secrets.token_urlsafe(18)

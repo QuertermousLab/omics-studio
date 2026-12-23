@@ -11,6 +11,13 @@ User documentation: [README.md](README.md). The repository rules in [../AGENTS.m
   may stay open.
 - Never turn sign-in off or change who can sign in without the user's word. The PAM helper is installed with sudo by
   the user (`sudo auth/install-pam-helper.sh`); never copy anything from NFS to a root-owned path yourself.
+- `disabledAccounts` changes only through `Store.set_account_disabled` (it ends the sessions and refuses
+  administrators; `update_settings` rejects the key). A disabled account still goes through the password check, with a
+  random password, so neither the answer nor its time shows that it is disabled: keep it so. Account names' GECOS text is
+  written by other people: escape it.
+- Accounts whose login shell is `nologin` / `false` (`verify.NO_LOGIN`; the owner's decision, 2026-12-23) are refused the
+  same way, administrators too, and `AuthServer.watch_logins` ends their sessions every minute, only on a successful
+  lookup that shows such a shell: a directory-service failure must not sign anyone out.
 - To test as someone signed in, create a session in the store (`sessions.Store(...).create_session(...)`) or an access
   password, and delete them (and their log rows) afterwards. Never ask for or store a THOR password.
 - The site is HTTP for now: passwords are RSA-encrypted in the page (`web/login.mjs`, BigInt, no Web Crypto on HTTP);

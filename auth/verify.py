@@ -16,6 +16,9 @@ from pathlib import Path
 
 HELPER = "/usr/local/lib/omics-canvas/pam_check"
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+DISABLED = "disabled on the admin page"
+NO_LOGIN = "login disabled on THOR"
+NO_LOGIN_SHELLS = ("nologin", "false")
 
 
 def method():
@@ -25,6 +28,20 @@ def method():
     # the sudoers rule allows exactly `sudo -n <helper>` with no arguments (its trailing "")
     result = subprocess.run(["sudo", "-n", "-l", HELPER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return "pam" if result.returncode == 0 else "ssh"
+
+
+def has_login(entry):
+    """False for an account whose login is disabled on this machine (a nologin / false shell)."""
+    return os.path.basename(entry.pw_shell) not in NO_LOGIN_SHELLS
+
+
+def login_disabled(user):
+    """True only when this machine lists the account with its login disabled: a failed lookup (the directory service is
+    away) and a deleted account give False, so neither signs anyone out."""
+    try:
+        return not has_login(pwd.getpwnam(str(user)))
+    except (KeyError, OSError, ValueError):
+        return False
 
 
 def account_allowed(user, settings):
@@ -37,9 +54,27 @@ def account_allowed(user, settings):
         return "no such account"
     if entry.pw_uid < settings["minUid"] or entry.pw_uid == 65534:
         return "a system account"
+    if not has_login(entry):
+        return NO_LOGIN
+    if user in settings["disabledAccounts"]:
+        return DISABLED
     if settings["allowedAccounts"] and user not in settings["allowedAccounts"]:
         return "not in the allowed accounts"
     return None
+
+
+def accounts(settings):
+    """This machine's accounts except the system ones: {account: {"name": ..., "uid": ..., "login": ...}}. `name` is
+    free text of the account's owner (GECOS); `login` is False for a nologin / false shell."""
+    found = {}
+    for entry in pwd.getpwall():
+        if (entry.pw_uid < settings["minUid"] or entry.pw_uid == 65534 or entry.pw_name in found
+                or not ACCOUNT.fullmatch(entry.pw_name)):
+            continue
+        name = "".join(c for c in entry.pw_gecos.split(",")[0] if c.isprintable()).strip()[:80]
+        found[entry.pw_name] = {"name": name, "uid": entry.pw_uid,
+                                "login": has_login(entry)}
+    return found
 
 
 def check_password(user, password, state_dir, how=None):

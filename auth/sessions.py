@@ -37,6 +37,7 @@ DEFAULT_SETTINGS = {
     "lockoutMinutes": 15,    # ... within this window lock it for this long
     "minUid": 1000,          # THOR accounts below this uid (system accounts) cannot sign in
     "allowedAccounts": [],   # if set, only these THOR accounts can sign in
+    "disabledAccounts": [],  # THOR accounts that may not sign in (set_account_disabled; the admin page's switches)
 }
 PBKDF2_ROUNDS = 200000
 TRUSTED_NETWORKS = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
@@ -60,6 +61,10 @@ def token_hash(token):
 
 def password_digest(password, salt):
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ROUNDS).hex()
+
+
+def default_admin():
+    return os.environ.get("USER") or Path.home().name
 
 
 def cookie_token(cookie_header):
@@ -122,7 +127,7 @@ class Store:
                 if row["key"] in values:
                     values[row["key"]] = json.loads(row["value"])
         if not values["admins"]:
-            values["admins"] = [os.environ.get("USER") or Path.home().name]
+            values["admins"] = [default_admin()]
         return values
 
     def update_settings(self, changes):
@@ -132,6 +137,8 @@ class Store:
         for key, value in changes.items():
             if key not in DEFAULT_SETTINGS:
                 raise ValueError("Unknown setting {}".format(key))
+            if key == "disabledAccounts":  # set_account_disabled has the checks, and ends the sessions
+                raise ValueError("Accounts are switched off one at a time, under THOR accounts")
             if isinstance(DEFAULT_SETTINGS[key], list):
                 if isinstance(value, str):
                     value = [v for v in re.split(r"[\s,]+", value) if v]
@@ -146,9 +153,56 @@ class Store:
                     value = int(value)
             clean[key] = value
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # nobody switches an account off between this check and the write
+            if "admins" in clean:
+                blocked = set(clean["admins"] or [default_admin()]) & set(self.settings()["disabledAccounts"])
+                if blocked:
+                    raise ValueError("{} may not sign in: switch the account on under THOR accounts first".format(
+                        ", ".join(sorted(blocked))))
             for key, value in clean.items():
                 db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
         return self.settings()
+
+    def set_account_disabled(self, user, disabled):
+        """Switch a THOR account's sign-in off (its sessions end) or on again; returns how many live sessions ended."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # two switches at the same time must not undo each other
+            settings = self.settings()
+            names = set(settings["disabledAccounts"])
+            ended = 0
+            if disabled:
+                if user in settings["admins"]:
+                    raise ValueError("{} is an administrator: take the account off the administrators first".format(user))
+                names.add(user)
+                ended = self.account_activity().get(user, {}).get("sessions", 0)
+                db.execute("DELETE FROM sessions WHERE method = 'account' AND user = ?", (user,))
+            else:
+                names.discard(user)
+            db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('disabledAccounts', ?)",
+                       (json.dumps(sorted(names)),))
+        return ended
+
+    def end_account_sessions(self, barred):
+        """End the sessions of the THOR accounts for which `barred(user)` is true; returns {account: sessions ended}."""
+        with self.connect() as db:
+            users = [r["user"] for r in db.execute("SELECT DISTINCT user FROM sessions WHERE method = 'account'")]
+        users = [user for user in users if barred(user)]  # may ask a directory service: not while the database is open
+        if not users:
+            return {}
+        with self.connect() as db:
+            return {user: db.execute("DELETE FROM sessions WHERE method = 'account' AND user = ?", (user,)).rowcount
+                    for user in users}
+
+    def account_activity(self):
+        """{THOR account: {"last": its last sign-in in the log or the sessions, "sessions": live ones}}."""
+        with self.connect() as db:
+            activity = {r["user"]: {"last": r["last"], "sessions": 0} for r in db.execute(
+                "SELECT user, MAX(time) AS last FROM (SELECT user, time FROM log WHERE ok = 1 AND method = 'account' "
+                "UNION ALL SELECT user, created FROM sessions WHERE method = 'account') GROUP BY user")}
+        for s in self.sessions():
+            if s["method"] == "account" and s["user"] in activity:
+                activity[s["user"]]["sessions"] += 1
+        return activity
 
     # ---------- sessions
 
@@ -175,6 +229,8 @@ class Store:
                 return None
             lifetime = settings["rememberDays"] * 86400 if row["remember"] else settings["idleHours"] * 3600
             dead = now - row["last_seen"] > lifetime
+            if row["method"] == "account":  # also a sign-in that was under way when the account was switched off
+                dead = dead or row["user"] in settings["disabledAccounts"]
             if row["method"] == "password":
                 dead = dead or not row["password_exists"] or row["password_disabled"] or \
                     (row["password_expires"] is not None and now > row["password_expires"])
