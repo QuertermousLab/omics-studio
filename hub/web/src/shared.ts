@@ -15,6 +15,7 @@ export interface SharedEntry {
   screenKind?: string; stats?: Record<string, number>; ownerName?: string; users: string[]; added: number; updated: number;
   /** the caller has it (myUrl), a link that opens it now (any workspace's), the caller added it first */
   mine: boolean; myUrl: string | null; openUrl: string | null; author: boolean;
+  /** the caller may take it off the list */ mayHide?: boolean;
   /** being converted again; its source file changed or was removed since the conversion */
   updating?: boolean; sourceChanged?: boolean; sourceMissing?: boolean;
 }
@@ -194,7 +195,7 @@ function render() {
         <span class="sh-name__text"><strong>${esc(e.title)} ${flags}</strong><small>&lrm;${esc(where)}&lrm;</small></span></button></span>
       <small title="${esc(facts(e))}">${esc(facts(e))}</small>
       <small title="${esc(e.users.join(', '))}">${esc(e.author ? 'you' : e.ownerName ?? '?')}${others.length ? ` + ${others.length}` : ''}</small>
-      <span class="sh-end">${yours ? (e.author ? `${e.openUrl ? `<a class="btn btn--quiet btn--xs" href="${esc(e.myUrl ?? e.openUrl)}">Open</a>` : ''}<button type="button" class="btn btn--light btn--xs" data-sh-unshare>Unshare</button>` : '')
+      <span class="sh-end">${yours ? (e.author ? `${e.openUrl ? `<a class="btn btn--quiet btn--xs" href="${esc(e.myUrl ?? e.openUrl)}">Open</a>` : ''}${e.mayHide ? '<button type="button" class="btn btn--light btn--xs" data-sh-unshare>Unshare</button>' : ''}` : '')
         : have ? `<span class="chip chip--ok">in yours</span><a class="sh-peek" href="${esc(e.myUrl!)}">open</a>`
         : `<small>${esc(fmtAgo(e.updated > e.added + 60 ? e.updated : e.added))}</small>${e.openUrl ? `<a class="sh-peek" href="${esc(e.openUrl)}" title="Look at it first (${esc(e.ownerName ?? '')}'s link)">open</a>` : ''}`}</span>
     </div>`;

@@ -3,7 +3,7 @@
 // browser with format detection and conversion options. Datasets belong to the Genome Canvas workspace
 // that added them; other workspaces neither see nor change them (their links still open). "Shared datasets" (a
 // button by the datasets, also #shared) opens the lab's shared library (shared.ts) to add others' datasets in one click.
-import { api, chooseWorkspace, copyText, esc, fmtAgo, fmtBytes, fmtDuration, loadWorkspace, onWorkspace, toast, workspace } from './common';
+import { api, chooseWorkspace, copyText, esc, fmtAgo, fmtBytes, fmtDuration, loadWorkspace, mayChange, onWorkspace, toast, workspace } from './common';
 import { openReportsDialog } from './reports-dialog';
 import { bindShared, openShared, sharedButton, showCount } from './shared';
 
@@ -19,6 +19,9 @@ interface Dataset {
   inCombined?: string[];
   /** a project folder whose samples were edited here (project.json unchanged): the folder's own samples */
   edited?: boolean; folderSlides?: Dataset['slides'];
+  /** the THOR account that converted it; what the server lets the person signed in do: rename and edit it, delete its
+      generated files */
+  convertedBy?: string; mayEdit?: boolean; canDeleteFiles?: boolean;
 }
 /** one sample of a combined or edited dataset: a slide of one of the workspace's datasets; `id` = its current id */
 interface Pick { dataset: string; slide: string; title: string; id?: string }
@@ -29,12 +32,16 @@ interface Job {
   notices?: string[];
   /** times the job continued from its checkpoints after a restart */
   resumes?: number;
+  /** whether the person signed in may clear its record, stop it */
+  mayEdit?: boolean; mayStop?: boolean;
 }
 interface Entry { name: string; path: string; dir: boolean; size: number | null; mtime: number; hint: string | null; converted?: boolean }
 interface Listing { path: string; parent: string | null; entries: Entry[] }
 interface Info {
   path: string; type: string; ready: boolean; kind: Kind | null; title: string; size?: number;
-  details: Record<string, any>; output?: { path: string; exists: boolean; converted: boolean; writable: boolean; manifest: Record<string, any> | null };
+  details: Record<string, any>; output?: { path: string; exists: boolean; converted: boolean; writable: boolean; manifest: Record<string, any> | null;
+    /** why this person cannot convert it (it would replace an earlier conversion) */ locked?: string;
+    /** whether they may convert it again, replacing what is there */ mayReplace?: boolean };
   registered: Dataset[];
 }
 
@@ -191,7 +198,7 @@ export function mountManager(root: HTMLElement, kind: Kind) {
         <td class="ds__src">${member ? `<span class="mono small" title="${esc(member.source)}">&lrm;${esc(member.source)}&lrm;</span>` : ''}</td>
         <td class="nowrap ds__acts"><a class="btn btn--light btn--sm" href="${esc(url)}">Open</a>
           ${member && member.kind === 'crispr' ? '<button type="button" class="btn btn--quiet btn--sm" data-act="reports">Reports…</button>' : ''}
-          ${member ? `<button type="button" class="btn btn--quiet btn--sm" data-act="rename" title="Rename the dataset “${esc(member.title)}”">Rename</button>
+          ${member ? `${member.mayEdit ? `<button type="button" class="btn btn--quiet btn--sm" data-act="rename" title="Rename the dataset “${esc(member.title)}”">Rename</button>` : ''}
           <button type="button" class="btn btn--quiet btn--sm" data-act="remove" title="Remove the dataset “${esc(member.title)}” from your workspace">Remove</button>` : ''}</td>
       </tr>`;
     }).join('');
@@ -205,9 +212,9 @@ export function mountManager(root: HTMLElement, kind: Kind) {
           <button type="button" class="icon-btn sm ghost" data-act="copy" title="Copy the full link" aria-label="Copy link"><svg class="icon"><use href="#i-copy"/></svg></button></td>
         <td class="ds__src"><span class="mono small" title="${esc(d.source)}">&lrm;${esc(d.source)}&lrm;</span><div class="small muted">added ${fmtAgo(d.added)}</div></td>
         <td class="nowrap ds__acts"><a class="btn btn--primary btn--sm" href="${esc(d.url)}">Open</a>
-          ${d.combined || d.layout === 'project' ? '<button type="button" class="btn btn--quiet btn--sm" data-act="samples">Edit samples</button>' : ''}
+          ${d.mayEdit && (d.combined || d.layout === 'project') ? '<button type="button" class="btn btn--quiet btn--sm" data-act="samples">Edit samples</button>' : ''}
           ${d.kind === 'crispr' && !d.combined ? '<button type="button" class="btn btn--quiet btn--sm" data-act="reports">Reports…</button>' : ''}
-          <button type="button" class="btn btn--quiet btn--sm" data-act="rename">Rename</button>
+          ${d.mayEdit ? '<button type="button" class="btn btn--quiet btn--sm" data-act="rename">Rename</button>' : ''}
           <button type="button" class="btn btn--quiet btn--sm" data-act="remove">Remove</button></td>
       </tr>${open ? children(d) : ''}`;
     }).join('') || '<tr><td colspan="4" class="empty">Nothing matches the filter.</td></tr>'}</tbody>`;
@@ -242,9 +249,10 @@ export function mountManager(root: HTMLElement, kind: Kind) {
     if (btn.dataset.act === 'reports') openReportsDialog(d.id, d.title, () => {}, d.source);
     if (btn.dataset.act === 'remove') {
       const usedBy = datasets.filter((x) => x.combined && x.id !== d.id && x.slides.some((sl) => sl.fromDataset === d.id));
-      if (!confirm(`Remove “${d.title}” from your workspace?\n\nIts link ${d.url} stops working. Source data is never deleted.${d.combined ? '\nThe datasets it combines are kept and show in the list again.' : ''}${usedBy.length ? `\nIts files stay for ${usedBy.map((x) => `“${x.title}”`).join(', ')}, which combines it.` : ''}`)) return;
       const generated = !d.combined && (/\.vizhub\/?$/.test(d.root) || d.root.includes('/vizhub/state/converted/'));
-      const files = generated && confirm(`Also delete the converted viewer files?\n\n${d.root}\n\nOK = delete them · Cancel = keep them (adding the source again then needs no conversion).`);
+      const kept = generated && !d.canDeleteFiles ? `\nIts converted files are kept: only ${d.convertedBy ? `${d.convertedBy} (who converted it)` : 'the person who converted it'} or an administrator can delete them.` : '';
+      if (!confirm(`Remove “${d.title}” from your workspace?\n\nIts link ${d.url} stops working. Source data is never deleted.${d.combined ? '\nThe datasets it combines are kept and show in the list again.' : ''}${usedBy.length ? `\nIts files stay for ${usedBy.map((x) => `“${x.title}”`).join(', ')}, which combines it.` : ''}${kept}`)) return;
+      const files = generated && d.canDeleteFiles && confirm(`Also delete the converted viewer files?\n\n${d.root}\n\nOK = delete them · Cancel = keep them (adding the source again then needs no conversion).`);
       try {
         const r = await api<{ deletedFolder: string | null; keptFor: string[] }>(`/hub/api/datasets/${d.id}${files ? '?files=1' : ''}`, { method: 'DELETE' });
         toast(`Removed ${esc(d.title)}${r.deletedFolder ? ' and its converted files' : ''}${files && r.keptFor.length ? ` · files kept: also used by ${esc(r.keptFor.join(', '))}` : ''}`);
@@ -362,8 +370,11 @@ export function mountManager(root: HTMLElement, kind: Kind) {
   });
 
   // ---------------------------------------------------------------- jobs
+  /** the finished ones this person may take off the list */
+  const clearable = () => jobs.filter((j) => j.mayEdit && !['queued', 'running'].includes(j.status));
   function renderJobs() {
     $('jobs-block').hidden = !jobs.length;
+    $('clear').hidden = !clearable().length;
     const now = Date.now() / 1000;
     $('jobs').innerHTML = jobs.map((j) => {
       const active = j.status === 'running' || j.status === 'queued';
@@ -377,7 +388,7 @@ export function mountManager(root: HTMLElement, kind: Kind) {
         <div class="job__msg"><span>${esc(j.message)}</span><span class="muted">${active ? `${j.progress}% · ` : ''}${took}</span></div>
         <div class="job__acts">
           ${j.status === 'done' && j.url ? `<a class="btn btn--primary btn--sm" href="${esc(j.url)}">Open</a>` : ''}
-          ${active ? '<button type="button" class="btn btn--light btn--sm" data-cancel>Cancel</button>' : ''}
+          ${active && j.mayStop ? '<button type="button" class="btn btn--light btn--sm" data-cancel>Cancel</button>' : ''}
           <button type="button" class="btn btn--quiet btn--sm" data-log>${openLogs.has(j.id) ? 'Hide log' : 'Show log'}</button>
           <span class="small muted">output <span class="mono">${esc(j.out)}</span></span>
         </div>
@@ -420,7 +431,7 @@ export function mountManager(root: HTMLElement, kind: Kind) {
     if (t.closest('[data-log]')) { openLogs.has(id) ? openLogs.delete(id) : openLogs.add(id); loadJobs(); }
   });
   $('clear').onclick = async () => {
-    await Promise.all(jobs.filter((j) => !['queued', 'running'].includes(j.status)).map((j) => api(`/hub/api/jobs/${j.id}`, { method: 'DELETE' })));
+    await Promise.all(clearable().map((j) => api(`/hub/api/jobs/${j.id}`, { method: 'DELETE' }))).catch((err) => toast(esc(err.message)));
     loadJobs();
   };
 
@@ -587,7 +598,7 @@ export function mountManager(root: HTMLElement, kind: Kind) {
     } else if (info.type === 'unsupported') {
       action = '';
     } else if (info.ready) {
-      action = `<form data-addform><label class="lbl">Name <input class="input" name="title" value="${esc(info.title)}" /></label>
+      action = `<form data-addform><label class="lbl">Name <input class="input" name="title" value="${esc(info.title)}" ${reg.some((d) => !d.mayEdit) ? 'disabled' : ''} /></label>
         <p class="small muted">Already in the viewer format — loaded as it is, nothing is written.</p>
         <button class="btn btn--primary" type="submit">${reg.length ? 'Update' : 'Load'}</button></form>`;
     } else {
@@ -597,9 +608,11 @@ export function mountManager(root: HTMLElement, kind: Kind) {
         ${kind !== 'crispr' && (info.type === 'rds' || info.type === 'h5mu') ? `<div class="notice small">Multiome / scATAC / spatial ATAC objects with fragment files take long: building the accessibility tracks reads every fragment once
         (roughly 1 h per 50–100 GB on THOR). The conversion runs on THOR, so you can close this page; if THOR or the hub restarts, it continues from the last finished step.</div>` : ''}
       <p class="small muted">${where}${out?.exists && !out.converted ? ' (an unfinished conversion there continues from its checkpoints; “Convert again” starts over)' : ''}.</p>
-        <div class="btns">${out?.converted ? '<button class="btn btn--primary" type="submit" name="reuse">Load the converted files</button><button class="btn btn--light" type="submit" name="reconvert">Convert again</button>'
+        ${out?.locked ? `<div class="notice small">${esc(out.locked)}.</div>` : ''}
+        <div class="btns">${out?.converted ? `<button class="btn btn--primary" type="submit" name="reuse">Load the converted files</button>${out.mayReplace ? '<button class="btn btn--light" type="submit" name="reconvert">Convert again</button>' : ''}`
+          : out?.locked ? ''
           : `<button class="btn btn--primary" type="submit" ${running ? 'disabled' : ''}>${running ? 'Converting…' : out?.exists ? 'Continue & load' : 'Convert & load'}</button>
-             ${out?.exists && !running ? '<button class="btn btn--light" type="submit" name="reconvert">Start over</button>' : ''}`}</div>
+             ${out?.exists && !running && out.mayReplace ? '<button class="btn btn--light" type="submit" name="reconvert">Start over</button>' : ''}`}</div>
       </form>`;
     }
     box.innerHTML = `<div class="insp">
@@ -659,7 +672,8 @@ export function mountManager(root: HTMLElement, kind: Kind) {
     if (location.hash === '#shared' && !sharedFromHash) { sharedFromHash = true; openShared(kind, sharedOpts); }
     if (params.has('combine') || params.has('edit')) {
       const d = datasets.find((x) => x.id === params.get('edit'));
-      if (params.has('combine') || d) openCombine(d ?? null);
+      if (d && !d.mayEdit) toast(mayChange() ? 'Only who added this dataset, whose workspace this is or an administrator can edit it' : 'Sign in with your THOR account to edit a dataset');
+      else if (params.has('combine') || d) openCombine(d ?? null);
       params.delete('combine');
       params.delete('edit');
       history.replaceState(null, '', `${location.pathname}${params.toString() ? `?${params}` : ''}${location.hash}`);

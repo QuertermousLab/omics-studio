@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import posixpath
+import pwd
 import re
 import shutil
 import signal
@@ -127,6 +128,105 @@ def require_owner(d, ws):
         raise HTTPException(403, f'“{d["title"]}” belongs to workspace {d.get("ownerName") or "?"}; only that workspace can change it')
 
 
+# ----------------------------------------------------------------- what the kind of sign-in may do
+# Workspaces separate lists, they are not access control: anyone signed in can choose any of them. What is destroyed
+# goes by the sign-in (the owner's rule, 2026-12-22): the shared access password deletes and overwrites nothing (it may
+# add, and take a dataset off a list); a THOR account only what is its own; administrators everything. Without sign-in
+# nothing is limited. Its own: what it made (`account`, recorded here from the sign-in, never from a request; a job's
+# `startedBy`), what is in its own workspace (its Home, a manual one it created), and for converted files own_conversion.
+
+def signed_in_as(request: Request):
+    """'open' (no sign-in configured), 'internal', 'admin', 'account' (THOR) or 'password' (the shared access password)."""
+    if SIGN_IN is None:
+        return 'open'
+    who = getattr(request.state, 'identity', None) or {}  # set by require_sign_in
+    if who.get('admin'):
+        return 'admin'
+    return who['method'] if who.get('method') in ('account', 'internal') else 'password'
+
+
+def may_change(request: Request):
+    return signed_in_as(request) != 'password'
+
+
+def account_of(request: Request):
+    """The THOR account signed in; None for the access password (whatever its label), internal calls and no sign-in."""
+    who = getattr(request.state, 'identity', None) or {}
+    return who.get('user') if SIGN_IN is not None and who.get('method') == 'account' else None
+
+
+def own_workspace(user, ws):
+    """Whether workspace `ws` is THOR account `user`'s: its Home, or a manual one it created. Genome Canvas tells the hub
+    (only) who created it; a workspace it has not told about is nobody's."""
+    return bool(user and ws) and (ws.get('name') if ws.get('kind') == 'home' else ws.get('creator')) == user
+
+
+def owns(user, x, ws=None):
+    """Whether `x` (a dataset, shared entry, score, conversion …) is THOR account `user`'s; `ws`: the workspace it is in."""
+    if not user:
+        return False
+    return user in (x.get('account'), x.get('startedBy')) \
+        or own_workspace(user, ws or next((w for w in workspace_list() if w['id'] == x.get('owner')), None))
+
+
+def unlimited(request: Request):
+    return signed_in_as(request) in ('open', 'internal', 'admin')
+
+
+def may_edit(request: Request, x, ws=None):
+    """Whether this person may delete, rename or replace `x`."""
+    return unlimited(request) or owns(account_of(request), x, ws)
+
+
+def require_own(request: Request, x, action, ws=None):
+    require_account(request, action)
+    if not may_edit(request, x, ws):
+        maker, who = x.get('account') or x.get('startedBy'), []
+        ws = ws or {}
+        if maker:
+            who.append(maker)
+        if ws.get('kind') == 'home' and ws['name'] != maker:
+            who.append(ws['name'])
+        elif ws.get('creator') and ws['creator'] != maker:
+            who.append(f'the creator of workspace {ws["name"]}')
+        raise HTTPException(403, only(who, action))
+
+
+def only(who, action):
+    return f'Only {", ".join(who) + " or " if who else ""}an administrator can {action}'
+
+
+def generated(d):
+    """Whether the dataset's folder is one the hub writes (never source data)."""
+    root = Path(d['root'])
+    return not d.get('combined') and (root.name.endswith(detect.OUTPUT_SUFFIX) or STATE in root.parents)
+
+
+def own_conversion(d, user):
+    """Whether THOR account `user` started the conversion (`convertedBy`, recorded by the hub) or owns the source file
+    the folder was made from. The folder's own uid says nothing (the hub writes them all); no when it cannot be told."""
+    if not user:
+        return False
+    if d.get('convertedBy') == user:
+        return True
+    try:
+        source, root = os.path.realpath(d['source'], strict=True), os.path.realpath(d['root'])
+        if not d['source'].startswith('/') or source == root or source.startswith(root + '/'):
+            return False  # the folder was added as it is: its source is not recorded
+        return os.stat(source).st_uid == pwd.getpwnam(user).pw_uid
+    except (OSError, KeyError, ValueError):
+        return False
+
+
+def may_delete_files(request: Request, d):
+    return unlimited(request) or own_conversion(d, account_of(request))
+
+
+def require_account(request: Request, action):
+    if not may_change(request):
+        raise HTTPException(403, f'Sign in with your THOR account to {action}')
+
+
 # ----------------------------------------------------------------- helpers
 
 def under_root(path: str):
@@ -188,7 +288,7 @@ def view_url(d):
 
 
 def public(d):
-    return {**d, 'url': view_url(d), 'publicUrl': CONFIG['publicUrl'].rstrip('/') + view_url(d)}
+    return {**{k: v for k, v in d.items() if k != 'account'}, 'url': view_url(d), 'publicUrl': CONFIG['publicUrl'].rstrip('/') + view_url(d)}
 
 
 def folder_facts(root: Path, info):
@@ -228,9 +328,10 @@ def viewer_kind(info, wanted):
     return info['kind']
 
 
-def register_folder(root: Path, owner, *, title=None, source=None, job=None, id_=None, kind=None):
+def register_folder(root: Path, owner, *, title=None, source=None, job=None, id_=None, kind=None, account=None, rename=lambda d: True):
     """Register one ready viewer folder (slide, project or CRISPR screen) for a workspace, in the viewer `kind` asks
-    for when the data suits it (viewer_kind). Returns the dataset."""
+    for when the data suits it (viewer_kind). `account`: the THOR account that adds it. A dataset already there is
+    renamed to `title` only when `rename(dataset)`. Returns the dataset."""
     info = detect.inspect_folder(root)
     if info['type'] == 'viewer-collection' or not info.get('ready'):
         raise HTTPException(400, f'{root} is not a viewer dataset ({info["type"]})')
@@ -253,7 +354,7 @@ def register_folder(root: Path, owner, *, title=None, source=None, job=None, id_
             else:  # the folder's samples as they are now (e.g. a sample added to the project); edited ones are kept
                 existing.update(layout=layout, slides=slides)
             existing.update(facts, updated=int(time.time()))
-            if title:
+            if title and rename(existing):
                 existing['title'] = title
             if job:
                 existing['job'] = job
@@ -262,13 +363,49 @@ def register_folder(root: Path, owner, *, title=None, source=None, job=None, id_
             return existing
         name = title or info.get('title') or root.name
         generated = root.name.endswith(detect.OUTPUT_SUFFIX) or STATE in root.parents
+        # who converted this folder (kept in its library entry while no dataset shows it)
+        by = next((x['convertedBy'] for x in registry['datasets'] + library['entries'] if x['root'] == str(root) and x.get('convertedBy')), None)
         d = dict(id=id_ or (unique_id(name, f'{name}-{KIND_PATH[info["kind"]]}') if generated else unique_id(root.name, name, f'{root.name}-{KIND_PATH[info["kind"]]}')), kind=info['kind'], title=name, root=str(root), layout=layout, slides=slides,
                  source=source or str(root), added=int(time.time()), job=job, owner=owner['id'], ownerName=owner['name'],
-                 **folder_facts(root, info))
+                 **({'account': account} if account else {}), **({'convertedBy': by} if by else {}), **folder_facts(root, info))
         registry['datasets'].append(d)
         save_registry()
         record_library(d)
         return d
+
+
+def record_converter(root, user):
+    """The THOR account whose conversion made `root`, on every record of it."""
+    with lock:
+        for x in registry['datasets'] + library['entries']:
+            if x['root'] == str(root):
+                x['convertedBy'] = user
+        save_registry()
+        save_library()
+
+
+def record_attempt(out: Path, j):
+    """Remember who starts converting into `out`, and in which workspace, until it finishes (`j` None): they may continue
+    or start over what was interrupted. Kept in library.json, as the job can be cleared."""
+    with lock:
+        library.setdefault('started', {}).pop(str(out), None)
+        if j:
+            library['started'][str(out)] = {'account': j.get('startedBy'), 'owner': j.get('owner')}
+        save_library()
+
+
+def converted_before(out: Path):
+    """Whether `out` holds (or held, before an attempt to convert it again that did not finish) a finished conversion:
+    converting it again never makes someone its converter, who may delete its files. Remembered in library.json, as
+    the attempt overwrites the manifest and its job can be cleared."""
+    with lock:
+        known = library.setdefault('finished', [])
+        before = out.exists() and (str(out) in known or (detect.read_manifest(out) or {}).get('status') == 'done'
+                                   or any(x['root'] == str(out) for x in registry['datasets'] + library['entries']))
+        if before != (str(out) in known):
+            known.append(str(out)) if before else known.remove(str(out))
+            save_library()
+        return before
 
 
 # ----------------------------------------------------------------- shared library
@@ -326,6 +463,12 @@ def sample_marker(kind):
     return 'project.json' if kind == 'crispr' else 'slide.json'
 
 
+def speaks_for(d, e):
+    """Whether dataset `d` names and describes shared entry `e`: the workspace that added it, by the account that did (or
+    whose workspace it is). Someone else adding the folder there again does not rename what everyone sees."""
+    return d.get('owner') == e.get('owner') and (d.get('account') == e.get('account') or owns(d.get('account'), e))
+
+
 def record_library(d, now=None):
     """Remember a dataset in the shared library, or update its entry (its author's name and samples win)."""
     if d.get('fromLibrary'):  # a copy of a shared combined dataset: one more user of the original
@@ -340,14 +483,15 @@ def record_library(d, now=None):
         e = next((x for x in library['entries'] if x['key'] == key), None)
         snap = library_snapshot(d)
         if e is None:
-            e = dict(key=key, datasetId=d['id'], owner=d.get('owner'), ownerName=d.get('ownerName'), added=d.get('added') or now, users=[])
+            e = dict(key=key, datasetId=d['id'], owner=d.get('owner'), ownerName=d.get('ownerName'), added=d.get('added') or now, users=[],
+                     **({'account': d['account']} if d.get('account') else {}))
             library['entries'].append(e)
             e.update(snap)
-        elif e.get('owner') == d.get('owner'):
+        elif speaks_for(d, e):
             e.update(snap, datasetId=d['id'])
             if d.get('added', 0) >= now - 5:
                 e.pop('hidden', None)  # its author added it again
-        else:  # another workspace's dataset of the same folder: only the files' facts
+        else:  # someone else's dataset of the same folder: only the files' facts
             e.update({k: v for k, v in snap.items() if k not in ('title', 'description')})
         if d.get('ownerName') and d['ownerName'] not in e.setdefault('users', []):
             e['users'].append(d['ownerName'])
@@ -355,7 +499,7 @@ def record_library(d, now=None):
             stamp = folder_stamp(Path(d['root']), d['layout'])
             if stamp != e.get('stamp'):
                 e.update(stamp=stamp, updated=now)
-        if e.get('owner') == d.get('owner'):
+        if speaks_for(d, e):
             e['updated'] = now
         save_library()
 
@@ -398,7 +542,7 @@ def _sync_entry(e, reg, busy, now):
             slides = []
         first = e.get('stamp', -1) == -1  # recorded without reading the folder: not an update
         e.update(folder_facts(root, info), slides=slides, kind=info['kind'], stamp=stamp, updated=e.get('updated', now) if first else now)
-    author = next((d for d in reg if d['root'] == e['root'] and d.get('owner') == e.get('owner')), None)
+    author = next((d for d in reg if d['root'] == e['root'] and speaks_for(d, e)), None)
     if author:
         for k in ('title', 'description'):
             if author.get(k) and author[k] != e.get(k):
@@ -477,7 +621,8 @@ def library_seed():
             library['entries'].append(dict(key=str(out), datasetId=j.get('datasetId'), owner=j.get('owner'), ownerName=j.get('ownerName'),
                                            added=j.get('finished') or j['created'], updated=j.get('finished') or j['created'],
                                            users=[j['ownerName']] if j.get('ownerName') else [], kind=info['kind'], title=j.get('title') or info['title'],
-                                           root=str(out), source=j['source'], layout=layout, slides=[]))
+                                           root=str(out), source=j['source'], layout=layout, slides=[],
+                                           **({'account': j['startedBy']} if j.get('startedBy') else {})))
         keys.add(str(out))
     with lock:
         for e in library['entries']:
@@ -527,7 +672,7 @@ def enqueue(jid):
 
 
 def job_public(j, log_lines=0):
-    out = {k: v for k, v in j.items() if k != 'cmd'}
+    out = {k: v for k, v in j.items() if k not in ('cmd', 'again')}
     if log_lines:
         try:
             with open(STATE / 'jobs' / f'{j["id"]}.log', 'rb') as f:
@@ -651,7 +796,10 @@ def run_job(jid):
             return
         try:
             d = register_folder(Path(j['out']), {'id': j.get('owner'), 'name': j.get('ownerName')}, title=j.get('title'),
-                                source=j['source'], job=jid, id_=j['datasetId'], kind=j.get('kind'))
+                                source=j['source'], job=jid, id_=j['datasetId'], kind=j.get('kind'), account=j.get('startedBy'))
+            record_attempt(j['out'], None)
+            if j.get('startedBy') and not j.get('again'):
+                record_converter(j['out'], j['startedBy'])
             j.update(status='done', progress=100, finished=int(time.time()), message='Converted and loaded', datasetId=d['id'],
                      url=view_url(d))
         except Exception as e:
@@ -663,8 +811,42 @@ def run_job(jid):
         pump()
 
 
-def start_job(src: Path, info, body, owner):
+def replaces_output(src: Path, out, reconvert):
+    """Whether converting `src` replaces what is in its output folder (`out`: detect.inspect's): anything there, unless
+    it is an interrupted conversion of this very file, which continues from its checkpoints."""
+    folder = Path(out.get('path') or '')
+    if not out.get('writable') or not folder.exists():  # a folder of its own (state/converted/), or a new one
+        return False
+    try:
+        attempt, stamp = json.loads((folder / '.checkpoint' / 'source.json').read_text()), detect.source_stamp(src)
+        same = all(attempt.get(k) == stamp[k] for k in ('sourceSize', 'sourceMtime'))
+    except (OSError, ValueError, AttributeError):
+        same = False
+    return bool(reconvert) or not same or (detect.read_manifest(folder) or {}).get('status') == 'done'
+
+
+def may_convert(request: Request, src: Path, out, reconvert):
+    """Whether this person may convert `src` when its output folder (`out`: detect.inspect's) exists: (allowed, who may
+    otherwise). What is there is replaced by whoever may delete it, and by whoever began the conversion that was
+    interrupted; the one interrupted is also continued by whoever's workspace it began in, or has its dataset."""
+    folder, replaces = Path(out.get('path') or ''), replaces_output(src, out, reconvert)
+    if unlimited(request) or not out.get('writable') or not folder.exists():
+        return True, []
+    if not may_change(request):  # the shared access password continues, but replaces nothing
+        return not replaces, []
+    with lock:
+        user, begun = account_of(request), library.get('started', {}).get(str(folder)) or {}
+        records = [x for x in registry['datasets'] + library['entries'] if x['root'] == str(folder)]
+        by = next((x['convertedBy'] for x in records if x.get('convertedBy')), None)
+        allowed = begun.get('account') == user or own_conversion(dict(root=str(folder), source=str(src), convertedBy=by), user)
+        if not allowed and (not replaces or not converted_before(folder)):  # nothing finished is lost
+            allowed = owns(user, begun) or any(owns(user, {'owner': d.get('owner')}) for d in registry['datasets'] if d['root'] == str(folder))
+    return allowed, list(dict.fromkeys(x for x in (by, begun.get('account'), 'the owner of the source file') if x))
+
+
+def start_job(src: Path, info, body, owner, rename=lambda d: True, account=None):
     out = detect.output_dir(src)
+    continues = out.exists() and not replaces_output(src, info.get('output') or {}, body.get('reconvert'))
     if not detect.writable(src.parent):
         out = STATE / 'converted' / f'{slugify(src.name)}-{uuid.uuid4().hex[:6]}'
     title = (body.get('title') or '').strip() or info.get('title') or src.name
@@ -673,6 +855,8 @@ def start_job(src: Path, info, body, owner):
     # converting again keeps the workspace's dataset (its link) for this output folder
     prev = next((d for d in registry['datasets'] if d.get('owner') == owner['id'] and d['root'] == str(out)
                  and (kind == 'auto' or d['kind'] == kind)), None)
+    if prev and not rename(prev):
+        title = prev['title']
     did = prev['id'] if prev else unique_id(title, f'{title}-{KIND_PATH.get(body.get("kind") or info.get("kind") or "", "data")}')
     cmd = [PYTHON, '-u', str(HERE / 'converters' / 'convert.py'), str(src), str(out), '--id', did, '--title', title,
            '--kind', kind, '--rscript', ','.join(CONFIG.get('rscript') or ['Rscript'])]
@@ -697,8 +881,10 @@ def start_job(src: Path, info, body, owner):
     for spec in o.get('embedding') or []:
         cmd += ['--embedding', spec]
     jid = uuid.uuid4().hex[:10]
-    j = dict(id=jid, datasetId=did, owner=owner['id'], ownerName=owner['name'], source=str(src), out=str(out), type=info['type'], kind=kind if kind != 'auto' else info.get('kind'),
+    j = dict(id=jid, datasetId=did, owner=owner['id'], ownerName=owner['name'], startedBy=account, again=converted_before(out), source=str(src), out=str(out), type=info['type'], kind=kind if kind != 'auto' else info.get('kind'),
              title=title, status='queued', progress=0, message='Waiting for a free conversion slot', created=int(time.time()), cmd=cmd)
+    if not continues:
+        record_attempt(out, j)
     with lock:
         jobs[jid] = j
         save_jobs()
@@ -735,7 +921,8 @@ async def require_sign_in(request: Request, call_next):
         return await call_next(request)
     from starlette.concurrency import run_in_threadpool
     client = request.client.host if request.client else ''
-    if await run_in_threadpool(SIGN_IN.identity, request.headers, client):
+    request.state.identity = await run_in_threadpool(SIGN_IN.identity, request.headers, client)  # signed_in_as
+    if request.state.identity:
         return await call_next(request)
     if SIGN_IN_MODULE.wants_html(request.method, request.headers):
         target = request.url.path + (f'?{request.url.query}' if request.url.query else '')
@@ -886,6 +1073,12 @@ def browse(path: str = '', hidden: bool = False):
     return dict(path=str(p), parent=parent, entries=entries, writable=detect.writable(p))
 
 
+def convert_refused(request, who):
+    """Why this person cannot convert a file whose output folder exists."""
+    return 'Sign in with your THOR account to convert this file again: it would replace its earlier conversion' if not may_change(request) \
+        else only(who, 'convert this file again')
+
+
 @app.get('/hub/api/inspect')
 def inspect(path: str, request: Request):
     ws = workspace_of(request, required=False)
@@ -893,11 +1086,17 @@ def inspect(path: str, request: Request):
     info = detect.inspect(p)
     root = str(p) if info.get('ready') else (info.get('output') or {}).get('path')
     mine = [d for d in registry['datasets'] if own(d, ws)]
-    info['registered'] = [public(d) for d in mine if d['root'] == root or d.get('source') == str(p)]
+    info['registered'] = [{**public(d), 'mayEdit': may_edit(request, d, ws)} for d in mine if d['root'] == root or d.get('source') == str(p)]
     if info['type'] == 'viewer-collection':
         roots = {d['root']: d for d in mine}
         for it in info['details']['items']:
             it['registered'] = it['path'] in roots
+    out = info.get('output')
+    if out:
+        out['mayReplace'] = may_convert(request, p, out, True)[0]  # "Convert again" / "Start over"
+        allowed, who = may_convert(request, p, out, False)
+        if not out['converted'] and not allowed:
+            out['locked'] = convert_refused(request, who)
     return info
 
 
@@ -927,7 +1126,8 @@ def list_datasets(request: Request, kind: str = ''):
     combined dataset."""
     ws = workspace_of(request)
     inside = combined_into()
-    return [{**public(d), **({'inCombined': inside[d['id']]} if d['id'] in inside else {})}
+    return [{**public(d), **({'inCombined': inside[d['id']]} if d['id'] in inside else {}),
+             'mayEdit': may_edit(request, d, ws), 'canDeleteFiles': generated(d) and may_delete_files(request, d)}
             for d in sorted(registry['datasets'], key=lambda d: -d.get('added', 0))
             if own(d, ws) and (not kind or d['kind'] == kind)]
 
@@ -950,7 +1150,7 @@ def summary(request: Request):
         if e['kind'] in out and e['key'] not in members:
             out[e['kind']]['shared'] = out[e['kind']].get('shared', 0) + 1
     running = sum(1 for j in jobs.values() if j['status'] in ('queued', 'running') and ws and j.get('owner') == ws['id'])
-    return {'kinds': out, 'running': running, 'workspace': ws}
+    return {'kinds': out, 'running': running, 'workspace': ws and {k: ws.get(k) for k in ('id', 'name', 'kind')}}
 
 
 @app.post('/hub/api/datasets')
@@ -958,10 +1158,12 @@ async def add_dataset(request: Request):
     ws = workspace_of(request)
     body = await request.json()
     # inspecting a file (an h5ad's annotations, an rds) can take seconds on NFS: off the event loop
-    return await run_in_threadpool(_add_dataset, ws, body)
+    return await run_in_threadpool(_add_dataset, request, ws, body)
 
 
-def _add_dataset(ws, body):
+def _add_dataset(request, ws, body):
+    """Datasets and converted folders already there that are not this person's stay as they are."""
+    account, rename = account_of(request), lambda d: may_edit(request, d, ws)
     src = checked_path(body.get('path', ''))
     info = detect.inspect(src)
     title = (body.get('title') or '').strip() or None
@@ -969,14 +1171,15 @@ def _add_dataset(ws, body):
         raise HTTPException(400, info['details'].get('reason') or 'Unsupported file')
     if info['type'] == 'viewer-collection':
         picked = set(body.get('items') or [it['path'] for it in info['details']['items']])
-        added = [public(register_folder(Path(it['path']), ws)) for it in info['details']['items'] if it['path'] in picked]
+        added = [public(register_folder(Path(it['path']), ws, account=account)) for it in info['details']['items'] if it['path'] in picked]
         return {'datasets': added}
     if info.get('ready'):
-        return {'datasets': [public(register_folder(src, ws, title=title, kind=body.get('kind')))]}
+        return {'datasets': [public(register_folder(src, ws, title=title, kind=body.get('kind'), account=account, rename=rename))]}
     out = info.get('output') or {}
     if out.get('converted') and not body.get('reconvert'):
         m = out.get('manifest') or {}
-        d = register_folder(Path(out['path']), ws, title=title or m.get('title'), source=str(src), id_=None, kind=body.get('kind'))
+        d = register_folder(Path(out['path']), ws, title=title or m.get('title'), source=str(src), id_=None, kind=body.get('kind'),
+                            account=account, rename=rename)
         return {'datasets': [public(d)], 'reused': True}
     with lock:  # the check and the new job at once: two requests (now in threads) never start two conversions of a file
         running = next((j for j in jobs.values() if j['source'] == str(src) and j['status'] in ('queued', 'running')), None)
@@ -984,7 +1187,10 @@ def _add_dataset(ws, body):
             if running.get('owner') == ws['id']:
                 return {'job': job_public(running)}
             raise HTTPException(409, f'{running.get("ownerName")} is converting this file right now; add it again when that finishes')
-        return {'job': job_public(start_job(src, info, body, ws))}
+        allowed, who = may_convert(request, src, out, body.get('reconvert'))
+        if not allowed:
+            raise HTTPException(403, convert_refused(request, who))
+        return {'job': job_public(start_job(src, info, body, ws, rename=rename, account=account))}
 
 
 # ---------- combined datasets: several samples (slides of the workspace's datasets) shown as one project
@@ -1092,7 +1298,7 @@ async def add_combined(request: Request):
         did = unique_id(title, f'{title}-{KIND_PATH[kind]}')
         d = dict(id=did, kind=kind, title=title, description=str(body.get('description') or '')[:2000], root=f'combined:{did}',
                  layout='project', combined=True, slides=slides, added=int(time.time()), job=None,
-                 owner=ws['id'], ownerName=ws['name'], **combined_facts(slides))
+                 owner=ws['id'], ownerName=ws['name'], account=account_of(request), **combined_facts(slides))
         registry['datasets'].append(d)
         save_registry()
         record_library(d)
@@ -1101,13 +1307,16 @@ async def add_combined(request: Request):
 
 @app.patch('/hub/api/datasets/{id_}')
 async def edit_dataset(id_: str, request: Request):
+    require_account(request, 'rename or edit a dataset')
     body = await request.json()
     d = dataset(id_)
-    require_owner(d, workspace_of(request))
+    ws = workspace_of(request)
+    require_owner(d, ws)
+    require_own(request, d, 'rename or edit this dataset', ws)
     editable = d.get('combined') or d['layout'] == 'project'
     if 'slides' in body and not editable:
         raise HTTPException(400, 'Only datasets with several samples can be edited this way; use Combine datasets')
-    slides = combined_slides(body['slides'], workspace_of(request), d['kind'], current=d) if 'slides' in body else None
+    slides = combined_slides(body['slides'], ws, d['kind'], current=d) if 'slides' in body else None
     old_title = d['title']
     with lock:
         for k, n in (('title', 300), ('description', 2000)):
@@ -1189,8 +1398,11 @@ def sync_sample_names():
 @app.post('/hub/api/datasets/{id_}/restore')
 def restore_samples(id_: str, request: Request):
     """An edited project dataset: back to the samples of its folder's project.json."""
+    require_account(request, 'rename or edit a dataset')
     d = dataset(id_)
-    require_owner(d, workspace_of(request))
+    ws = workspace_of(request)
+    require_owner(d, ws)
+    require_own(request, d, 'rename or edit this dataset', ws)
     if not d.get('folderSlides'):
         raise HTTPException(400, 'This dataset has its folder\'s samples')
     with lock:
@@ -1206,6 +1418,10 @@ def restore_samples(id_: str, request: Request):
 def remove_dataset(id_: str, request: Request, files: bool = False):
     d = dataset(id_)
     require_owner(d, workspace_of(request))
+    if files and not d.get('combined') and not may_delete_files(request, d):
+        require_account(request, 'delete files')
+        raise HTTPException(403, f'Only {d["convertedBy"] + "," if d.get("convertedBy") else "the person"} who converted it{"," if d.get("convertedBy") else ""} '
+                                 'or an administrator can delete these files')
     removed = None
     if d.get('combined'):
         files = False  # it only points at other datasets' files
@@ -1217,7 +1433,7 @@ def remove_dataset(id_: str, request: Request, files: bool = False):
         files = False  # another workspace still shows these files: only unregister
     if files:
         # only folders this hub generated (with a vizhub.json manifest), never source data
-        if detect.read_manifest(root) and (root.name.endswith(detect.OUTPUT_SUFFIX) or STATE in root.parents):
+        if detect.read_manifest(root) and generated(d):
             shutil.rmtree(root)
             removed = str(root)
         else:
@@ -1232,17 +1448,19 @@ def remove_dataset(id_: str, request: Request, files: bool = False):
 
 # ---------- shared library: every workspace's datasets, for everyone
 
-def library_public(e, ws, reg):
-    """An entry as the pages show it: whether the caller has it, and a link that opens it now (any workspace's)."""
+def library_public(e, ws, reg, may_hide=True):
+    """An entry as the pages show it: whether the caller has it (and may take it off the list), and a link that opens
+    it now (any workspace's)."""
     if e.get('combined'):
         cands = [d for d in reg if d.get('fromLibrary') == e['key'] or d['id'] == e.get('datasetId')]
     else:
         cands = [d for d in reg if d['root'] == e['root'] and not d.get('combined')]
     mine = next((d for d in cands if own(d, ws)), None)
     live = mine or next((d for d in cands if d.get('owner') == e.get('owner')), None) or (cands[0] if cands else None)
-    out = {k: v for k, v in e.items() if k not in ('stamp', 'owner', 'hidden')}
+    out = {k: v for k, v in e.items() if k not in ('stamp', 'owner', 'hidden', 'convertedBy', 'account')}
     out.update(nSamples=len(e.get('slides') or []), mine=bool(mine), myUrl=view_url(mine) if mine else None,
                openUrl=view_url(live) if live else None, author=bool(ws) and e.get('owner') == ws['id'])
+    out['mayHide'] = out['author'] and may_hide
     return out
 
 
@@ -1273,7 +1491,7 @@ def list_library(request: Request, kind: str = ''):
     with lock:
         reg = list(registry['datasets'])
         entries = [e for e in library['entries'] if not e.get('hidden') and (not kind or e['kind'] == kind)]
-        return [library_public(e, ws, reg) for e in sorted(entries, key=lambda e: -max(e.get('updated', 0), e.get('added', 0)))]
+        return [library_public(e, ws, reg, may_edit(request, e, ws)) for e in sorted(entries, key=lambda e: -max(e.get('updated', 0), e.get('added', 0)))]
 
 
 @app.post('/hub/api/library/add')
@@ -1298,7 +1516,7 @@ async def add_from_library(request: Request):
             did = unique_id(title, f'{title}-{KIND_PATH[e["kind"]]}')
             d = dict(id=did, kind=e['kind'], title=title, description=e.get('description') or '', root=f'combined:{did}', layout='project',
                      combined=True, slides=slides, added=int(time.time()), job=None, owner=ws['id'], ownerName=ws['name'],
-                     fromLibrary=e['key'], **combined_facts(slides))
+                     fromLibrary=e['key'], account=account_of(request), **combined_facts(slides))
             registry['datasets'].append(d)
             save_registry()
             record_library(d)
@@ -1309,17 +1527,20 @@ async def add_from_library(request: Request):
     mine = next((d for d in reg if own(d, ws) and d['root'] == e['root'] and not d.get('combined') and (not kind or d['kind'] == kind)), None)
     if mine:
         return {'dataset': public(mine), 'existing': True}
-    return {'dataset': public(register_folder(Path(e['root']), ws, title=title, source=e.get('source'), kind=kind))}
+    return {'dataset': public(register_folder(Path(e['root']), ws, title=title, source=e.get('source'), kind=kind,
+                                               account=account_of(request)))}
 
 
 @app.post('/hub/api/library/hide')
 async def hide_from_library(request: Request):
     """Its author takes an entry off the shared list (it comes back if they add the dataset again)."""
+    require_account(request, 'take a dataset off the shared list')
     ws = workspace_of(request)
     body = await request.json()
     e = library_entry(str(body.get('key', '')))
     if e.get('owner') != ws['id']:
         raise HTTPException(403, f'Only {e.get("ownerName") or "the workspace that added it"} can take it off the shared list')
+    require_own(request, e, 'take it off the shared list', ws)
     with lock:
         e['hidden'] = True
         save_library()
@@ -1332,7 +1553,7 @@ async def hide_from_library(request: Request):
 def list_jobs(request: Request, kind: str = ''):
     ws = workspace_of(request)
     mine = [j for j in jobs.values() if j.get('owner') == ws['id'] and (not kind or j.get('kind') == kind)]
-    return [job_public(j) for j in sorted(mine, key=lambda j: -j['created'])[:50]]
+    return [{**job_public(j), 'mayEdit': may_edit(request, j, ws), 'mayStop': may_stop(request, j, ws)} for j in sorted(mine, key=lambda j: -j['created'])[:50]]
 
 
 @app.get('/hub/api/jobs/{jid}')
@@ -1343,13 +1564,21 @@ def get_job(jid: str, log: int = 40):
     return job_public(j, log_lines=log)
 
 
+def may_stop(request: Request, j, ws):
+    # the shared access password stops any conversion of the workspace it chose: it can be continued
+    return not may_change(request) or may_edit(request, j, ws)
+
+
 @app.post('/hub/api/jobs/{jid}/cancel')
 def cancel_job(jid: str, request: Request):
     j = jobs.get(jid)
     if not j:
         raise HTTPException(404, 'No such job')
-    if j.get('owner') != workspace_of(request)['id']:
+    ws = workspace_of(request)
+    if j.get('owner') != ws['id']:
         raise HTTPException(403, 'Only the workspace that started this conversion can stop it')
+    if not may_stop(request, j, ws):
+        require_own(request, j, 'stop this conversion', ws)
     if j['status'] in ('queued', 'running'):
         j.update(status='cancelled', message='Cancelled · converting the same file again continues from its checkpoints', finished=int(time.time()))
         with lock:
@@ -1367,8 +1596,10 @@ def cancel_job(jid: str, request: Request):
 
 @app.delete('/hub/api/jobs/{jid}')
 def forget_job(jid: str, request: Request):
-    j = jobs.get(jid)
-    if j and j.get('owner') == workspace_of(request)['id'] and j['status'] not in ('queued', 'running'):
+    require_account(request, 'delete conversion records')
+    j, ws = jobs.get(jid), workspace_of(request)
+    if j and j.get('owner') == ws['id'] and j['status'] not in ('queued', 'running'):
+        require_own(request, j, 'delete this conversion record', ws)
         with lock:
             jobs.pop(jid, None)
             save_jobs()
@@ -1533,18 +1764,34 @@ def report_file(rid: str, rest: str, request: Request):
     return FileResponse(target, headers={'cache-control': 'private, max-age=300'})
 
 
+def may_edit_report(request: Request, d, ws, link=None):
+    """Unlink or rename a linked report (`link`: its record), or hide a found one. Everyone with the screen sees them, so
+    having the screen in one's workspace is not enough: the account that linked it, or whose workspace has the screen and
+    who converted it (or owns its source)."""
+    user = account_of(request)
+    return unlimited(request) or (bool(user) and (link or {}).get('account') == user) or (own_workspace(user, ws) and own_conversion(d, user))
+
+
+def report_refused(link, action):
+    return only([*([link['account']] if (link or {}).get('account') else []), 'the person who converted the screen (in their own workspace)'], action)
+
+
 @app.get('/hub/api/datasets/{id_}/reports')
 def dataset_reports(id_: str, request: Request):
     d = dataset(id_)
-    require_owner(d, workspace_of(request))
-    return [dict(r, url=f'/hub/api/reports/{report_id(r["path"])}/{quote(Path(r["path"]).name)}') for r in report_list(d['root'], d.get('source'))]
+    ws = workspace_of(request)
+    require_owner(d, ws)
+    links = {r['path']: r for r in (reports.get(d['root']) or {}).get('add') or []}
+    return [dict(r, url=f'/hub/api/reports/{report_id(r["path"])}/{quote(Path(r["path"]).name)}',
+                 mayRemove=may_edit_report(request, d, ws, links.get(r['path']))) for r in report_list(d['root'], d.get('source'))]
 
 
 @app.post('/hub/api/datasets/{id_}/reports')
 async def add_report(id_: str, request: Request):
     """Link an HTML report to a screen (for everyone who has the screen)."""
     d = dataset(id_)
-    require_owner(d, workspace_of(request))
+    ws = workspace_of(request)
+    require_owner(d, ws)
     if d['kind'] != 'crispr' or d.get('combined'):
         raise HTTPException(400, 'Reports belong to a CRISPR screen (add them to the screens a combined dataset holds)')
     body = await request.json()
@@ -1554,7 +1801,13 @@ async def add_report(id_: str, request: Request):
     title = str(body.get('title') or '').strip()[:120]
     with lock:
         entry = reports.setdefault(d['root'], {})
-        entry['add'] = [r for r in entry.get('add') or [] if r['path'] != str(p)] + [dict(path=str(p), **({'title': title} if title else {}))]
+        link = next((r for r in entry.get('add') or [] if r['path'] == str(p)), None)
+        if link and not may_edit_report(request, d, ws, link):
+            raise HTTPException(403, 'This report is linked already; ' + ('sign in with your THOR account to rename it' if not may_change(request)
+                                                                         else report_refused(link, 'rename it')))
+        account = link.get('account') if link else account_of(request)
+        entry['add'] = [r for r in entry.get('add') or [] if r['path'] != str(p)] + [
+            dict(path=str(p), **({'title': title} if title else {}), **({'account': account} if account else {}))]
         entry['hide'] = [h for h in entry.get('hide') or [] if h != str(p)]
         _save('reports.json', reports)
     return dataset_reports(id_, request)
@@ -1563,12 +1816,19 @@ async def add_report(id_: str, request: Request):
 @app.delete('/hub/api/datasets/{id_}/reports')
 def remove_report(id_: str, path: str, request: Request):
     """Unlink a report (a found one is hidden). The HTML file is never deleted."""
+    require_account(request, 'unlink a report')
     d = dataset(id_)
-    require_owner(d, workspace_of(request))
+    ws = workspace_of(request)
+    require_owner(d, ws)
     with lock:
-        entry = reports.setdefault(d['root'], {})
+        entry = reports.get(d['root']) or {}
+        link = next((r for r in entry.get('add') or [] if r['path'] == path), None)
+        if not may_edit_report(request, d, ws, link):
+            raise HTTPException(403, report_refused(link, 'remove this report'))
+        reports[d['root']] = entry
         entry['add'] = [r for r in entry.get('add') or [] if r['path'] != path]
-        if path in found_reports(d.get('source')):
+        # linking a report that is also found gives no right to hide it: it is then listed as found again
+        if path in found_reports(d.get('source')) and may_edit_report(request, d, ws):
             entry['hide'] = list(dict.fromkeys((entry.get('hide') or []) + [path]))
         if not entry['add'] and not entry.get('hide'):
             reports.pop(d['root'], None)
@@ -1737,9 +1997,10 @@ def _compute_module_score(body):
 
 
 @app.get('/hub/api/module-scores')
-def list_module_scores(base: str):
+def list_module_scores(base: str, request: Request):
     _, folder = slide_folder(base)
-    return MODULES.saved(folder)
+    ws = workspace_of(request, required=False)
+    return [{**{k: v for k, v in x.items() if k != 'account'}, 'mayEdit': own(x, ws) and may_edit(request, x, ws)} for x in MODULES.saved(folder)]
 
 
 @app.post('/hub/api/module-scores')
@@ -1747,10 +2008,10 @@ async def save_module_score(request: Request):
     """Save a score under a label: computed again here, kept as a float32 file beside the others of the slide."""
     ws = workspace_of(request)
     body = await request.json()
-    return await run_in_threadpool(_save_module_score, ws, body)
+    return await run_in_threadpool(_save_module_score, request, ws, body)
 
 
-def _save_module_score(ws, body):
+def _save_module_score(request, ws, body):
     _, folder = slide_folder(body.get('base'))
     name = ' '.join(str(body.get('name') or '').split())[:80]
     if not name:
@@ -1763,9 +2024,11 @@ def _save_module_score(ws, body):
         raise HTTPException(409, 'The genes are still being ranked: try again in a moment')
     values, how = module_values(matrix, ranks, idx, str(body.get('method') or 'auc'))
     entry = {'name': name, 'assay': matrix.key, **how, 'genes': info['used'], 'missing': info['missing'],
-             'converted': info['converted'], 'owner': ws['id'], 'ownerName': ws['name'], 'created': int(time.time()),
+             'converted': info['converted'], 'owner': ws['id'], 'ownerName': ws['name'], 'account': account_of(request), 'created': int(time.time()),
              'min': float(values.min()), 'max': float(values.max())}
-    return MODULES.save(folder, entry, values)
+    saved = MODULES.save(folder, entry, values,
+                         replace=lambda x: require_own(request, x, f'replace the score “{x["name"]}”; save it under another name', ws))
+    return {k: v for k, v in saved.items() if k != 'account'}
 
 
 @app.get('/hub/api/module-scores/values')
@@ -1782,8 +2045,12 @@ def module_score_values(base: str, id: str):
 
 @app.delete('/hub/api/module-scores')
 def delete_module_score(base: str, id: str, request: Request):
+    require_account(request, 'delete a saved score')
     ws = workspace_of(request)
     _, folder = slide_folder(base)
+    x = next((x for x in MODULES.saved(folder) if x['id'] == id), None)
+    if x and own(x, ws):
+        require_own(request, x, 'delete this score', ws)
     try:
         MODULES.delete(folder, id, ws['id'])
     except KeyError:

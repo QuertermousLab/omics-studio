@@ -823,6 +823,54 @@ class SignInTests(InterfaceTests):
         self.assertFalse(json.loads(super().request("GET", "/great/api/status", headers=self.guest)[2])["admin"])
         self.assertEqual(super().request("GET", "/great/api/settings", headers=self.guest)[0], 403)
 
+    def test_who_may_delete_an_analysis(self):
+        gate = self.httpd.sign_in[0]
+        carol = {"Cookie": "{}={}".format(self.module.COOKIE, gate.store.create_session("carol", "account", True))}
+
+        def delete(who, maker=None, workspace=ALICE):
+            body, content_type = multipart({"assembly": "hg38", "fgText": "chrA\t100\t200\n", "account": "dave", "owner": "dave"})
+            status, _, text = self.request("POST", "/great/api/jobs", body, dict(maker or self.guest, **{
+                "Content-Type": content_type, "X-Vizhub-Workspace": workspace}))
+            self.assertEqual(status, 200, text)
+            job = json.loads(text)["job"]
+            self.assertNotIn("account", job)
+            job = job["id"]
+            headers = dict(who, **{"X-Vizhub-Workspace": workspace})  # {}: another backend on this machine, not the gateway
+            listed = json.loads(InterfaceTests.request(self, "GET", "/great/api/jobs", headers=headers)[2])["jobs"]
+            listed = next(item for item in listed if item["id"] == job)
+            self.assertNotIn("account", listed)
+            status, _, text = InterfaceTests.request(self, "DELETE", "/great/api/jobs/" + job, headers=headers)
+            self.assertEqual(listed["mayDelete"], status == 200)
+            return status, json.loads(text), (self.httpd.great.jobs_dir / job).exists()
+
+        status, answer, kept = delete(self.guest)
+        self.assertEqual((status, answer["error"], kept), (403, "Sign in with your THOR account to delete an analysis", True))
+        self.httpd.great.update_settings({"minIntervalSeconds": 0, "maxJobsPerHour": 0})
+        gateway = {"X-Forwarded-For": "10.0.0.8"}
+        carol.update(gateway)
+        bob = dict(gateway, Cookie="{}={}".format(self.module.COOKIE, gate.store.create_session("bob", "account", True)))
+        gate.store.update_settings({"admins": ["root"]})
+        gate.cache.clear()
+        admin = dict(gateway, Cookie="{}={}".format(self.module.COOKIE, gate.store.create_session("root", "account", True)))
+        lab, old = "manual-" + "a" * 18, "manual-" + "b" * 18
+        FakeCanvas.workspaces = FakeCanvas.workspaces + [{"id": lab, "name": "Lab", "kind": "manual", "creator": "alice"},
+                                                         {"id": old, "name": "Old", "kind": "manual", "creator": None}]
+        self.httpd.canvas.cache = (0, [])
+        lab_words = "the creator of workspace Lab or an administrator"
+        for maker, workspace, own, words in (  # run by (None: the access password), in, whose it is, who a refusal names
+                (bob, ALICE, "alice bob", "bob, alice or an administrator"), (None, ALICE, "alice", "alice or an administrator"),
+                (bob, lab, "alice bob", "bob, " + lab_words), (None, lab, "alice", lab_words),
+                (bob, old, "bob", "bob or an administrator"), (None, old, "", "an administrator")):
+            for name, who in (("guest", self.guest), ("alice", self.alice), ("bob", bob), ("carol", carol), ("admin", admin), ("internal", {})):
+                with self.subTest(workspace=workspace, words=words, who=name):
+                    may = name in own.split() + ["admin", "internal"]
+                    status, answer, kept = delete(who, maker, workspace)
+                    self.assertEqual((status, kept), (200, False) if may else (403, True))
+                    if not may and name != "guest":
+                        self.assertEqual(answer["error"], "Only {} can delete this analysis".format(words))
+        self.httpd.sign_in = (None, None)  # no sign-in configured
+        self.assertEqual(delete({"X-Forwarded-For": "10.0.0.8"})[0], 200)
+
     def test_open_interfaces_never_read_server_files(self):
         no_session = {"X-Forwarded-For": "10.0.0.8"}
         body, content_type = multipart({"outputType": "batch", "requestSpecies": "hg38",

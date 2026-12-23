@@ -88,6 +88,22 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
   itself (no workspace in Genome Canvas, access-password sign-ins), holds the manager (hide / restore Home, delete
   manual) and tells the other open pages about a change (they follow: hub pages and GREAT update, Genome Canvas
   reloads). Genome Canvas's workspace page is the manager only (the user's decision, 2026-11-06).
+- **Who may delete or overwrite** (the user's rule, 2026-12-22; by the sign-in, checked on the server, the pages only hide
+  the buttons, by flags on each item: `mayEdit`, `mayChange`, `mayHide`, …): the shared access password adds, but deletes,
+  hides, renames and replaces nothing (it may take a dataset off a list and cancel or continue a conversion); a THOR
+  account only **its own**; administrators everything; without sign-in, and for internal calls, nothing is limited.
+  - *Its own* content (Favorites, tracksets, shared tracks, datasets, shared entries, scores, GREAT analyses, conversion
+    records): the account that made it — `account` (`startedBy` on a job), recorded by the server from the sign-in, never
+    from a request, never sent to the pages — or whose **workspace** it is in: the Home of that name, or a manual one it
+    created (`creator`, which Genome Canvas tells the hub and GREAT only; a workspace not known is nobody's). Content
+    without either: administrators only. A name taken by someone else's is refused, another name is free.
+  - *Files*: a conversion's belong to who converted it (`convertedBy`) or owns the source file: deleting them, converting
+    again. An interrupted one is also continued by who began it (`started` in `library.json`) or whose workspace has it.
+  - *Reports* are kept per data folder, for everyone with the screen: who linked it, or who has the screen in their own
+    workspace and converted it (or owns its source).
+  - *Workspaces*: deleted by their creator, hidden / restored by the Home's own account.
+  - A new route that destroys something checks it too: hub `require_own` / `may_delete_files` / `may_convert`, Genome
+    Canvas `refuse_change` / `may_manage`, GREAT `may_delete`; it records the maker of what it creates.
 - Datasets and jobs belong to a Genome Canvas workspace (`owner`); never list, rename or delete another
   workspace's datasets. Removing a dataset deletes files only in folders the hub generated (`*.vizhub/`).
   The exception by design is the shared library (`state/library.json`, the "Shared datasets" dialog in

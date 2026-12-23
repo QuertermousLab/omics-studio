@@ -1272,7 +1272,7 @@ def list_shared_profiles(exclude_owner):
     return sorted(found.values(), key=lambda item: item.get("updatedAt") or "", reverse=True)
 
 
-def list_profiles(owner="genome"):
+def list_profiles(owner="genome", may_change=lambda record: True):
     owner = normalized_profile_owner(owner)
     directory = profile_directory(owner)
     directory.mkdir(parents=True, exist_ok=True)
@@ -1289,7 +1289,7 @@ def list_profiles(owner="genome"):
             continue
         if isinstance(record, dict) and isinstance(record.get("state"), dict):
             seen.add(profile_id)
-            profiles.append(profile_summary(record))
+            profiles.append(dict(profile_summary(record), mayChange=may_change(record)))
     profiles.sort(key=lambda item: item.get("updatedAt") or "", reverse=True)
     return profiles
 
@@ -1359,8 +1359,9 @@ def normalized_trackset(payload):
     }
 
 
-def public_tracksets(store, workspace):
-    """Every trackset, its members checked against their files; one whose files are all gone is left out."""
+def public_tracksets(store, workspace, may_change):
+    """Every trackset, its members checked against their files; one whose files are all gone is left out.
+    `may_change(trackset, workspace)`: whether this person may change one of the workspace's."""
     out = []
     for item in store.list_tracksets():
         present = 0
@@ -1376,6 +1377,8 @@ def public_tracksets(store, workspace):
         if not present:
             continue
         item["mine"] = item.pop("ownerId") == (workspace or {}).get("id")
+        item["mayChange"] = item["mine"] and may_change(item, workspace)
+        item.pop("account")
         out.append(item)
     return out
 
@@ -1444,7 +1447,7 @@ def seed_shared_tracks(store, home_root=HOME_ROOT):
     return added
 
 
-def record_shared_track(store, root_id, path, kind, genome, workspace):
+def record_shared_track(store, root_id, path, kind, genome, workspace, account=None):
     """Remember a server file a workspace has just loaded (shared data roots only)."""
     if LOCAL_MODE or root_id not in DATA_ROOTS or not workspace:
         return
@@ -1453,7 +1456,7 @@ def record_shared_track(store, root_id, path, kind, genome, workspace):
         stat = path.stat()
         file_format, _ = detect_format(format_filename(path))
         store.record_shared_track(root_id, relative, path.name, file_format, kind, stat.st_size,
-                                  int(stat.st_mtime), str(genome or "")[:40], workspace)
+                                  int(stat.st_mtime), str(genome or "")[:40], workspace, account)
     except Exception as exc:  # the track loads either way
         print("Warning: could not record shared track {}: {}".format(path, exc), file=sys.stderr)
 
@@ -1645,8 +1648,60 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
     def signed_in_with_access_password(self):
         if SIGN_IN is None:
             return False
-        identity = SIGN_IN.identity(self.headers, self.client_address[0])
-        return bool(identity) and identity.get("method") == "password"
+        return bool(self.identity) and self.identity.get("method") == "password"
+
+    def refuse_access_password(self, action):
+        """True, with HTTP 403 sent, for the shared access password: it adds, but deletes and replaces nothing."""
+        if not self.signed_in_with_access_password():
+            return False
+        if self.request_body_unread():
+            self.discard_request_body()
+        self.send_api_error(403, "Sign in with your THOR account to {}".format(action))
+        return True
+
+    # Whose something is (the owner's rule, 2026-12-22): a workspace is its Home's account's or its creator's; what is
+    # in one (Favorites, tracksets, shared tracks) also the `account`'s that made it, recorded here from the sign-in.
+    # Only they and administrators delete, hide or replace it.
+
+    def account(self):
+        """The THOR account signed in; None for the access password (whatever its label), internal calls, no sign-in."""
+        return self.identity.get("user") if SIGN_IN is not None and self.identity.get("method") == "account" else None
+
+    def may_change(self, item, workspace):
+        """`item`: something made in `workspace` (None: in none that is known)."""
+        if SIGN_IN is None or self.identity.get("admin") or self.identity.get("method") == "internal":
+            return True
+        owner = workspace and (workspace["name"] if workspace["kind"] == "home" else workspace.get("creator"))
+        return self.account() is not None and self.account() in (owner, item.get("account"))
+
+    def refuse_change(self, item, workspace, action):
+        """True, with HTTP 403 sent, when this person may not `action` (what may_change says)."""
+        if self.refuse_access_password(action):
+            return True
+        if self.may_change(item, workspace):
+            return False
+        who = [item["account"]] if item.get("account") else []
+        if workspace and workspace["kind"] == "home" and workspace["name"] not in who:
+            who.append(workspace["name"])
+        elif workspace and workspace.get("creator") and workspace["creator"] not in who:
+            who.append("the creator of workspace {}".format(workspace["name"]))
+        self.send_api_error(403, "Only {} can {}".format(
+            "{} or an administrator".format(", ".join(who)) if who else "an administrator", action))
+        return True
+
+    def may_manage(self, workspace):
+        """Delete a manual workspace, hide or restore a Home one."""
+        return self.may_change({}, workspace)
+
+    def refuse_workspace_change(self, workspace):
+        if self.may_manage(workspace):
+            return False
+        self.send_api_error(403, "Only {} or an administrator can hide or restore this Home workspace".format(workspace["name"])
+                            if workspace["kind"] == "home" else "Only its creator or an administrator can delete this workspace")
+        return True
+
+    def listed_workspace(self, workspace):
+        return dict(self.public_workspace(workspace), mayManage=self.may_manage(workspace))
 
     @staticmethod
     def public_workspace(workspace):
@@ -1675,8 +1730,11 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         ]
         return {
             "selected": self.public_workspace(self.current_workspace()),
-            "workspaces": [self.public_workspace(item) for item in workspaces],
-            "hiddenHomeWorkspaces": [self.public_workspace(item) for item in hidden],
+            # the hub and GREAT apply the same rule: they (and nobody else) are told who made a workspace
+            "workspaces": [dict(self.listed_workspace(item), creator=item.get("creator")) for item in workspaces]
+            if self.identity and self.identity.get("method") == "internal" else [self.listed_workspace(item) for item in workspaces],
+            "hiddenHomeWorkspaces": [self.listed_workspace(item) for item in hidden],
+            "mayChange": not self.signed_in_with_access_password(),
         }
 
     def data_roots(self):
@@ -1694,9 +1752,11 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
 
     def signed_in(self):
         """True to answer the request; otherwise the sign-in page (pages) or HTTP 401 (API, data) was sent."""
+        self.identity = None  # a handler serves every request of its connection
         if SIGN_IN is None or urlparse(self.path).path == "/api/health":
             return True
-        if SIGN_IN.identity(self.headers, self.client_address[0]):
+        self.identity = SIGN_IN.identity(self.headers, self.client_address[0])
+        if self.identity:
             return True
         if SIGN_IN_MODULE.wants_html(self.command, self.headers):
             self.send_response(302)
@@ -1806,11 +1866,12 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/liftover/jobs/"):
                 self.handle_liftover_job(path.rsplit("/", 1)[-1])
             elif path == "/api/tracksets":
-                self.send_json({"tracksets": [] if LOCAL_MODE else public_tracksets(self.workspace_store, self.current_workspace())})
+                self.send_json({"tracksets": [] if LOCAL_MODE else public_tracksets(self.workspace_store, self.current_workspace(), self.may_change)})
             elif path == "/api/profiles":
                 workspace = self.current_workspace()
                 owner = self.authenticated_user()
-                self.send_json({"user": workspace["name"], "workspaceId": workspace["id"], "profiles": list_profiles(owner),
+                self.send_json({"user": workspace["name"], "workspaceId": workspace["id"],
+                                "profiles": list_profiles(owner, lambda record: self.may_change(record, workspace)),
                                 "shared": [] if LOCAL_MODE else list_shared_profiles(owner)})
             elif path.startswith("/api/shared-profiles/"):
                 self.handle_get_shared_profile(path)
@@ -1897,7 +1958,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self.read_workspace_body()
-            workspace = self.workspace_store.create(payload.get("name"))
+            workspace = self.workspace_store.create(payload.get("name"), self.account())
         except (WorkspaceError, ValueError) as exc:
             self.send_api_error(400, str(exc))
             return
@@ -1934,6 +1995,8 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         if not self.same_origin_request():
             self.send_api_error(403, "Cross-site workspace changes are not allowed")
             return
+        if self.refuse_access_password("restore a workspace"):
+            return
         try:
             payload = self.read_workspace_body()
             workspace_id = str(payload.get("id") or "")
@@ -1943,6 +2006,8 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             )
             if not existing:
                 raise WorkspaceError("Home directory was not found")
+            if self.refuse_workspace_change(existing):
+                return
             self.workspace_store.restore_home(workspace_id)
         except (WorkspaceError, ValueError) as exc:
             self.send_api_error(400, str(exc))
@@ -1986,7 +2051,10 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         profile_id = profile_id_for_name(name)
         target = directory / (profile_id + ".json")
         previous_path = next((candidate for candidate in profile_candidates(owner, profile_id) if candidate.is_file()), target)
-        previous = read_json(previous_path, {})
+        previous = read_json(previous_path, {}) or {}
+        if previous_path.is_file() and self.refuse_change(previous, self.current_workspace(),
+                                                          "replace the Favorite “{}”; save it under another name".format(name)):
+            return
         now = datetime.now(timezone.utc).isoformat()
         record = {
             "schema": "genome-canvas-profile",
@@ -1995,6 +2063,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             "owner": owner,
             "name": name,
             "ownerName": self.current_workspace()["name"],
+            "account": previous.get("account") if previous_path.is_file() else self.account(),
             "shared": previous.get("shared") is True,
             "createdAt": previous.get("createdAt", now),
             "updatedAt": now,
@@ -2022,6 +2091,8 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         if not isinstance(record, dict):
             self.send_api_error(404, "Favorite profile not found")
             return
+        if not shared and self.refuse_change(record, self.current_workspace(), "stop sharing this Favorite"):
+            return
         record.update(shared=shared, ownerName=self.current_workspace()["name"])
         temporary = target.with_suffix(".tmp")
         with temporary.open("w", encoding="utf-8") as handle:
@@ -2036,6 +2107,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         if not isinstance(record, dict) or record.get("shared") is not True:
             self.send_api_error(404, "This Favorite is no longer shared")
             return
+        record.pop("account", None)
         self.send_json(record)
 
     def handle_liftover_regions(self):
@@ -2112,12 +2184,18 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         if not self.same_origin_request():
             self.send_api_error(403, "Cross-site changes are not allowed")
             return
+        if trackset_id and self.refuse_access_password("change a trackset"):
+            return
         try:
             values = normalized_trackset(self.read_json_body(MAX_PROFILE_BYTES, "Trackset"))
-            if trackset_id and not self.workspace_store.get_trackset(trackset_id):
+            workspace = self.current_workspace()
+            current = self.workspace_store.get_trackset(trackset_id) if trackset_id else None
+            if trackset_id and not current:
                 raise FileNotFoundError("This trackset no longer exists")
+            if current and current["ownerId"] == workspace["id"] and self.refuse_change(current, workspace, "change this trackset"):
+                return
             new_id = trackset_id or secrets.token_hex(6)
-            saved = self.workspace_store.save_trackset(new_id, values, self.current_workspace())
+            saved = self.workspace_store.save_trackset(new_id, values, workspace, self.account())
         except FileNotFoundError as exc:
             self.send_api_error(404, str(exc))
             return
@@ -2127,7 +2205,8 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as exc:
             self.send_api_error(400, str(exc))
             return
-        saved = next((item for item in public_tracksets(self.workspace_store, self.current_workspace()) if item["id"] == saved["id"]), saved)
+        saved.pop("account")
+        saved = next((item for item in public_tracksets(self.workspace_store, workspace, self.may_change) if item["id"] == saved["id"]), saved)
         self.send_json({"trackset": saved}, 200 if trackset_id else 201)
 
     def handle_get_profile(self, profile_id):
@@ -2140,6 +2219,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         if not record:
             self.send_api_error(404, "Favorite profile not found")
             return
+        record.pop("account", None)
         self.send_json(record)
 
     def do_DELETE(self):
@@ -2152,9 +2232,13 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             if not self.same_origin_request():
                 self.send_api_error(403, "Cross-site workspace changes are not allowed")
                 return
+            if self.refuse_access_password("delete or hide a workspace"):
+                return
             workspace_id = path.rsplit("/", 1)[-1]
             workspace = self.workspace_store.get_manual(workspace_id)
             if workspace:
+                if self.refuse_workspace_change(workspace):
+                    return
                 try:
                     self.workspace_store.delete(workspace_id)
                 except WorkspaceError as exc:
@@ -2167,6 +2251,8 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
                 )
                 if not workspace:
                     self.send_api_error(404, "Workspace was not found")
+                    return
+                if self.refuse_workspace_change(workspace):
                     return
                 self.workspace_store.hide_home(workspace_id, workspace["name"])
             headers = {}
@@ -2181,8 +2267,13 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             if not self.same_origin_request():
                 self.send_api_error(403, "Cross-site changes are not allowed")
                 return
+            if self.refuse_access_password("delete a trackset"):
+                return
+            workspace, current = self.current_workspace(), self.workspace_store.get_trackset(path.rsplit("/", 1)[-1])
+            if current and current["ownerId"] == workspace["id"] and self.refuse_change(current, workspace, "delete this trackset"):
+                return
             try:
-                self.workspace_store.delete_trackset(path.rsplit("/", 1)[-1], self.current_workspace()["id"])
+                self.workspace_store.delete_trackset(path.rsplit("/", 1)[-1], workspace["id"])
             except PermissionError as exc:
                 self.send_api_error(403, str(exc))
                 return
@@ -2198,10 +2289,14 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[a-f0-9]{20}", profile_id):
             self.send_api_error(400, "Invalid profile id")
             return
+        if self.refuse_access_password("delete a Favorite"):
+            return
         owner = self.authenticated_user()
         targets = [candidate for candidate in profile_candidates(owner, profile_id) if candidate.is_file()]
         if not targets:
             self.send_api_error(404, "Favorite profile not found")
+            return
+        if self.refuse_change(read_json(targets[0], {}) or {}, self.current_workspace(), "delete this Favorite"):
             return
         for target in targets:
             target.unlink()
@@ -2296,12 +2391,12 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
                 reference["fastaURL"] = track["url"]
                 if track.get("indexURL"):
                     reference["indexURL"] = track["indexURL"]
-            record_shared_track(self.workspace_store, root_id, path, "reference", query.get("genome", [""])[0], workspace)
+            record_shared_track(self.workspace_store, root_id, path, "reference", query.get("genome", [""])[0], workspace, self.account())
             self.send_json({"kind": "reference", "reference": reference})
             return
 
         if not private_liftover(path):
-            record_shared_track(self.workspace_store, root_id, path, "track", query.get("genome", [""])[0], workspace)
+            record_shared_track(self.workspace_store, root_id, path, "track", query.get("genome", [""])[0], workspace, self.account())
         # the build the file says it is on (a few KB of its header, or its name): the page offers a liftover
         build = liftover_tools.detect_build(path, file_format)
         if build:
@@ -2323,7 +2418,9 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             item["rootLabel"] = root["label"]
             owner = item.pop("ownerId")
             item["mine"] = owner == workspace["id"]
-            item["removable"] = item["mine"] or not owner  # nobody owns files from old saved views
+            # files from old saved views are in no workspace
+            item["removable"] = (item["mine"] or not owner) and self.may_change(item, workspace if item["mine"] else None)
+            item.pop("account")
             item["loadedByMe"] = workspace["name"] in item["users"]
             tracks.append(item)
         self.send_json({"tracks": tracks})
@@ -2332,10 +2429,16 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
         if not self.same_origin_request():
             self.send_api_error(403, "Cross-site changes are not allowed")
             return
+        if self.refuse_access_password("take a track off the shared list"):
+            return
         try:
             body = self.read_json_body(MAX_WORKSPACE_BYTES, "Shared track request")
-            self.workspace_store.hide_shared_track(str(body.get("root", "")), str(body.get("path", "")),
-                                                   self.current_workspace()["id"])
+            key, workspace = (str(body.get("root", "")), str(body.get("path", ""))), self.current_workspace()
+            item = self.workspace_store.get_shared_track(*key)
+            if item and item["ownerId"] in (None, workspace["id"]) and self.refuse_change(
+                    item, workspace if item["ownerId"] else None, "take this track off the shared list"):
+                return
+            self.workspace_store.hide_shared_track(*key, workspace["id"])
         except PermissionError as exc:
             self.send_api_error(403, str(exc))
             return

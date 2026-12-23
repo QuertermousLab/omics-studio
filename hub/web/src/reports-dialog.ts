@@ -3,7 +3,7 @@
 // the CRISPR datasets page (Reports…). Reports are kept per data folder by the hub (state/reports.json).
 import { api, esc } from './common';
 
-interface Report { path: string; title: string; found: boolean; url: string }
+interface Report { path: string; title: string; found: boolean; url: string; /** the server lets this person unlink (or hide) it */ mayRemove?: boolean }
 interface Entry { name: string; path: string; dir: boolean }
 interface Listing { path: string; parent: string | null; entries: Entry[] }
 
@@ -44,7 +44,7 @@ export async function openReportsDialog(id: string, title: string, changed: () =
   const render = (list: Report[]) => {
     q('list').innerHTML = list.length ? list.map((r) => `<li class="reports__row"><a href="${esc(r.url)}" target="_blank" rel="noopener"><b>${esc(r.title)}</b> ↗</a>
         <span class="mono small muted" title="${esc(r.path)}">${esc(r.path)}</span>${r.found ? '<span class="chip">found next to the results</span>' : ''}
-        <button type="button" class="btn btn--quiet btn--xs" data-path="${esc(r.path)}">Remove</button></li>`).join('')
+        ${r.mayRemove ? `<button type="button" class="btn btn--quiet btn--xs" data-path="${esc(r.path)}">Remove</button>` : ''}</li>`).join('')
       : '<li class="muted small">No report linked yet — locate its HTML file below.</li>';
   };
   const browse = async (path: string): Promise<boolean> => {

@@ -11,6 +11,9 @@ export const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => ES
 
 export interface Workspace { id: string; name: string; kind: string }
 let current: Workspace | null = null;
+let changeAllowed = true;
+/** False for the shared access password: it adds, but renames, replaces and deletes nothing (the server refuses it). */
+export const mayChange = () => changeAllowed;
 let loaded: Promise<Workspace | null> | null = null;
 const listeners: ((w: Workspace | null) => void)[] = [];
 
@@ -41,7 +44,8 @@ function setWorkspace(w: Workspace | null) {
 }
 
 export function loadWorkspace() {
-  return (loaded ??= gc<{ selected: Workspace | null; workspaces: Workspace[] }>('workspaces').then((d) => {
+  return (loaded ??= gc<{ selected: Workspace | null; workspaces: Workspace[]; mayChange?: boolean }>('workspaces').then((d) => {
+    changeAllowed = d.mayChange !== false;
     setWorkspace(d.selected);
     return d.selected;
   }).catch(() => { setWorkspace(null); return null; }));
@@ -55,7 +59,7 @@ interface ChooserModule {
   selectWorkspace(id: string): Promise<Workspace>;
   watchWorkspace(currentId: () => string | null | undefined, onChange: (w: Workspace | null) => void): void;
 }
-const CHOOSER_URL = '/genome-canvas/workspace-chooser.mjs?v=20261217.1';
+const CHOOSER_URL = '/genome-canvas/workspace-chooser.mjs?v=20261222.1';
 // Figure export (SVG, PNG, vector PDF), shared with Genome Canvas and GREAT: also served by Genome Canvas.
 const FIGURE_URL = '/genome-canvas/figure-export.mjs?v=20261217.1';
 interface FigureModule { figureBlob(svg: string, format: string, options?: { scale?: number; title?: string }): Promise<Blob> }
@@ -141,7 +145,9 @@ export function initChrome(navId: string) {
         : `Your ${navId === 'crispr' ? 'CRISPR screens' : `${PAGE_TITLE[navId].replace(' viewer', '').toLowerCase()} datasets`}`;
     } else title.removeAttribute('href');
   }
-  // Omics Canvas desktop app (desktop/): the native window calls these and listens to postToDesktop
+  // Omics Canvas desktop app (desktop/): the native window calls these and listens to postToDesktop. It ignores a
+  // failed call and reloads the page: say why it failed first (an alert waits, a toast would go with the reload)
+  const told = <T>(call: Promise<T>) => call.catch((e: Error) => { alert(e.message); return null; });
   (window as any).VizHubDesktop = {
     setTheme(theme: string) { applyTheme(theme === 'dark' ? 'dark' : 'light'); return true; },
     exportPNG() { return (window as any).VizHubDesktop.exportFigure('png'); },
@@ -167,8 +173,8 @@ export function initChrome(navId: string) {
       return list.filter((d) => !d.inCombined?.length);
     },
     // sidebar context menu of the Mac app (the Datasets page offers the same)
-    renameDataset: (id: string, title: string) => api(`/hub/api/datasets/${encodeURIComponent(id)}`, { method: 'PATCH', body: { title } }),
-    removeDataset: (id: string) => api(`/hub/api/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    renameDataset: (id: string, title: string) => told(api(`/hub/api/datasets/${encodeURIComponent(id)}`, { method: 'PATCH', body: { title } })),
+    removeDataset: (id: string) => told(api(`/hub/api/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' })),
     // the sidebar's "Shared datasets": this page's dialog (shared.ts), else the app opens the dataset page at #shared
     showShared() {
       if (!sharedOpener) return false;

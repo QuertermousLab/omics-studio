@@ -6,7 +6,7 @@ import { installManhattanRenderer } from "./manhattan-style.mjs?v=20261216.1";
 import { locusCompareSVG, locusCompareTSV, snpTooltip } from "./locuscompare.mjs?v=20261217.2";
 import { DARK_CANVAS, LIGHT_CANVAS, canvasTheme, installDarkCanvasAdapter, setCanvasTheme } from "./canvas-theme.mjs?v=20261007.2";
 import { normalizeReferenceResources } from "./reference-resources.mjs?v=20261005.1";
-import { announceWorkspace, chooseWorkspace, watchWorkspace } from "./workspace-chooser.mjs?v=20261217.1";
+import { announceWorkspace, chooseWorkspace, watchWorkspace } from "./workspace-chooser.mjs?v=20261222.1";
 import { installAlphaGenome } from "./alphagenome.mjs?v=20261120.5";
 import { figureBlob, saveBlob } from "./figure-export.mjs?v=20261217.1";
 import {
@@ -1064,6 +1064,7 @@ function workspaceChoice(workspace, { hidden = false } = {}) {
     if (hidden) restoreHomeWorkspace(workspace);
     else removeWorkspace(workspace);
   });
+  action.hidden = workspace.mayManage === false;  // administrators, its creator, the Home's own account
   row.append(icon, copy, action);
 
   if (!hidden) {
@@ -1903,7 +1904,7 @@ function renderTracksetRow(set) {
   const modified = document.createElement("small");
   modified.textContent = String(set.updatedAt || "").slice(0, 10);
   modifiedCell.append(modified);
-  if (set.mine) {
+  if (set.mayChange) {  // its maker, whose workspace it is, an administrator
     const edit = document.createElement("button");
     edit.type = "button";
     edit.className = "secondary-button small trackset-edit";
@@ -1976,12 +1977,12 @@ function renderSharedFileRow(item, missing = false) {
     modified.textContent = humanDate(item.modified);
     modified.title = `${humanSize(item.size)} · first shared ${item.createdAt.slice(0, 10)}`;
     modifiedCell.append(modified);
-    if (item.mine || item.removable) {
+    if (item.removable) {
       const unshare = document.createElement("button");
       unshare.type = "button";
       unshare.className = "icon-button ghost small";
       unshare.title = item.mine ? "Take it off the shared list (shared again when you load it again)"
-        : "Take it off the shared list: it came from a saved view, so no workspace owns it (shared again when someone loads it)";
+        : "Take it off the shared list: it came from a saved view, so it is in no workspace (shared again when someone loads it)";
       unshare.setAttribute("aria-label", `Stop sharing ${item.name}`);
       unshare.innerHTML = '<svg class="icon"><use href="#i-x"/></svg>';
       unshare.addEventListener("click", () => unshareTrack(item));
@@ -2804,6 +2805,9 @@ async function renderFavoriteProfiles() {
           toast(`Could not delete profile: ${error.message}`, "error");
         }
       });
+      // what the server refuses: its maker, whose workspace this is and administrators stop sharing or delete it
+      share.hidden = profile.shared && profile.mayChange === false;
+      remove.hidden = profile.mayChange === false;
       actions.append(load, share, download, remove);
       row.append(copy, actions);
       ui.profileList.append(row);

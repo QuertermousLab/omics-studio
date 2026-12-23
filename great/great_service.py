@@ -486,9 +486,9 @@ class GreatService:
         self.maintenance.start()
 
     def submit(self, assembly, fg_bytes, bg_bytes=None, raw_params=None, client="", owner=None, source="web",
-               name="", bg_name="", version=None):
+               name="", bg_name="", version=None, account=None):
         """Read the regions, wait for the limits, run the analysis with GREAT `version` (4.0.4, 3.0.0; aliases such
-        as 3 are accepted); returns the finished job (job.json)."""
+        as 3 are accepted); returns the finished job (job.json). `account`: the THOR account that runs it."""
         s = self.settings()
         version = great.great_version(version)
         if not self.available(assembly, version):
@@ -518,7 +518,7 @@ class GreatService:
                    "params": params, "rule": great.rule_description(params), "name": name or "Test regions",
                    "backgroundName": bg_name or ("Background regions" if bg is not None else ""),
                    "background": "regions" if bg is not None else "wholeGenome", "client": client, "owner": owner,
-                   "source": source, "report": fg_report, "backgroundReport": bg_report, "warnings": warnings,
+                   "account": account, "source": source, "report": fg_report, "backgroundReport": bg_report, "warnings": warnings,
                    "status": "running"}
             (folder / "job.json").write_text(json.dumps(job))
             great.write_job_regions(folder, "fg.tsv.gz", fg)
@@ -568,6 +568,7 @@ class GreatService:
                                "terms": list(term_ids)}, assembly=great.job_key(job), timeout=600)
 
     def jobs_of(self, owner, limit=50):
+        """The workspace's finished analyses, newest first, with the `account` that ran each (the server's, not the page's)."""
         out = []
         if not owner or not self.jobs_dir.is_dir():
             return out
@@ -579,7 +580,7 @@ class GreatService:
             except (OSError, ValueError):
                 continue
             if job.get("owner") == owner and job.get("status") == "done":  # only results that can be opened
-                out.append(public_job(job))
+                out.append(dict(public_job(job), account=job.get("account")))
                 if len(out) >= limit:
                     break
         return out
@@ -641,8 +642,8 @@ def background_holding(fg, bg, params):
 
 
 def public_job(job):
-    """job.json without the client address, for pages and the API."""
-    return {k: v for k, v in job.items() if k not in ("client",)}
+    """job.json without the client address and the account that ran it, for pages and the API."""
+    return {k: v for k, v in job.items() if k not in ("client", "account")}
 
 
 # ---------------------------------------------------------------- forms (multipart without the cgi module)

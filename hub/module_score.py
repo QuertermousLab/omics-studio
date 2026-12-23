@@ -386,16 +386,22 @@ class ModuleScores:
         except (OSError, ValueError):
             return []
 
-    def save(self, folder: Path, entry: dict, values: np.ndarray):
+    def save(self, folder: Path, entry: dict, values: np.ndarray, replace=lambda earlier: None):
+        """Keep a score; the workspace's earlier one of that name is replaced (`replace` raises when it must not be) and
+        stays its maker's (`account`)."""
         where = self.saved_dir / self.folder_key(folder)
         where.mkdir(parents=True, exist_ok=True)
         with self.lock:
             items = self.saved(folder)
+            earlier = [x for x in items if x['name'].lower() == entry['name'].lower() and x.get('assay') == entry.get('assay')
+                       and x.get('owner') == entry.get('owner')]
+            for x in earlier:
+                replace(x)
+                entry['account'] = x.get('account')
+            kept = [x for x in items if x not in earlier]
             entry['id'] = secrets.token_hex(6)
             values.astype('<f4').tofile(where / f'{entry["id"]}.f32')
-            items = [x for x in items if not (x['name'].lower() == entry['name'].lower() and x.get('assay') == entry.get('assay')
-                                               and x.get('owner') == entry.get('owner'))] + [entry]
-            self._write(where, items)
+            self._write(where, kept + [entry])
         return entry
 
     def delete(self, folder: Path, score_id: str, owner: str):

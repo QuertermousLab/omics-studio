@@ -48,7 +48,8 @@ the web app: plain HTML, CSS and ES modules.
   `"id": "8b314e678286"` (the id of the old `~/baldar/IGV/data` path) so share links made before
   the move keep working — never drop it. Runtime state lives in `.genomecanvas/` (workspaces.sqlite3,
   sessions = share links, profiles = Favorites) and must never be deleted or committed. A Favorite with
-  `"shared": true` is listed for every workspace (`/api/profiles` → `shared`; only its workspace changes it).
+  `"shared": true` is listed for every workspace (`/api/profiles` → `shared`; changed only in its workspace, by who
+  saved it, whose workspace it is, or an administrator: `may_change`, see "Who may delete or overwrite" in `../AGENTS.md`).
   Tracksets live in the `tracksets` table of `workspaces.sqlite3` (members are files in shared data roots, never
   Home folders; "overlay" sets load as one IGV `merged` track). `data/` is not in git: it holds the lab's local
   tracks, `data/ENCODE/hg38/Layered_H3K27ac/` (UCSC's 7 ENCODE H3K27ac bigWigs, the "Layered H3K27ac (ENCODE)"

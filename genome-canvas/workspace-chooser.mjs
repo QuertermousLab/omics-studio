@@ -221,18 +221,22 @@ function render() {
   const row = (w, actions) => `<div class="ocws-row${w.id === state.selected?.id ? " on" : ""}"><b>${esc(w.name)}</b>
     <small>${w.id === state.selected?.id ? "current · " : ""}${esc(kindLabel(w))}</small><span class="ocws-actions">${actions}</span></div>`;
   const open = (w) => w.id === state.selected?.id ? "" : `<button type="button" class="ocws-btn small" data-ocws-pick="${esc(w.id)}">Open</button>`;
+  // mayManage: this person may delete, hide or restore it (administrators, its creator, the Home's own account)
+  const remove = (w, action, label, look = "") => w.mayManage === false ? ""
+    : `<button type="button" class="ocws-btn small${look}" data-ocws-action="${action}" data-id="${esc(w.id)}">${label}</button>`;
   const homes = state.workspaces.filter((w) => w.kind === "home");
   const manual = state.workspaces.filter((w) => w.kind !== "home");
   body.innerHTML = `<div style="display:grid;gap:10px">
     <section class="ocws-group"><h3>Server Home workspaces <small>discovered from /home</small></h3><div class="ocws-rows">${homes.map((w) =>
-      row(w, `${open(w)}<button type="button" class="ocws-btn small" data-ocws-action="hide" data-id="${esc(w.id)}">Hide</button>`)).join("")
+      row(w, open(w) + remove(w, "hide", "Hide"))).join("")
       || '<p class="ocws-note">No Home workspaces.</p>'}</div></section>
     <section class="ocws-group"><h3>Manual workspaces <small>start in shared /nfs</small></h3><div class="ocws-rows">${manual.map((w) =>
-      row(w, `${open(w)}<button type="button" class="ocws-btn small danger" data-ocws-action="delete" data-id="${esc(w.id)}">Delete</button>`)).join("")
+      row(w, open(w) + remove(w, "delete", "Delete", " danger"))).join("")
       || '<p class="ocws-note">No manual workspaces yet.</p>'}</div></section>
     ${state.hidden.length ? `<details class="ocws-group"><summary>Hidden Home workspaces (${state.hidden.length})</summary><div class="ocws-rows">${state.hidden.map((w) =>
-      row(w, `<button type="button" class="ocws-btn small" data-ocws-action="restore" data-id="${esc(w.id)}">Restore</button>`)).join("")}</div></details>` : ""}
-    <p class="ocws-note">Hiding a Home workspace never deletes its files; deleting a manual workspace keeps its files on disk.</p></div>`;
+      row(w, remove(w, "restore", "Restore"))).join("")}</div></details>` : ""}
+    <p class="ocws-note">Hiding a Home workspace never deletes its files; deleting a manual workspace keeps its files on disk.${
+      [...state.workspaces, ...state.hidden].some((w) => w.mayManage === false) ? " Only its creator (or the Home's own account) and administrators can do it." : ""}</p></div>`;
 }
 
 function renderList() {

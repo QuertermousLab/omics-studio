@@ -11,7 +11,7 @@ const api = (path) => new URL(`api/${path}`, new URL(".", location.href)).toStri
 const appURL = (path) => new URL(`${CANVAS}${path}`, location.href).toString();
 // Omics Canvas's workspace chooser and manager, served by Genome Canvas (the same window in every module)
 let chooserModule = null;
-const chooser = () => (chooserModule ??= import(appURL("workspace-chooser.mjs?v=20261217.1")));
+const chooser = () => (chooserModule ??= import(appURL("workspace-chooser.mjs?v=20261222.1")));
 let figureModule = null;
 const figureExport = () => (figureModule ??= import(appURL("figure-export.mjs?v=20261217.1")));
 
@@ -347,7 +347,7 @@ async function renderRecent() {
       <tr><td><a href="#job=${job.id}">${escapeHTML(job.name)}</a></td><td>${job.assembly}${job.version && job.version !== state.status.version ? ` <small>GREAT ${escapeHTML(job.version)}</small>` : ""}</td>
       <td>${formatNumber(job.summary?.regions)}</td><td>${job.background === "regions" ? escapeHTML(job.backgroundName) : "whole genome"}</td>
       <td>${new Date(job.created * 1000).toLocaleString()}</td>
-      <td><button class="icon-button ghost small" type="button" data-delete="${job.id}" title="Delete"><svg class="icon"><use href="#i-trash"/></svg></button></td></tr>`).join("")}</tbody>`;
+      <td>${job.mayDelete === false ? "" : `<button class="icon-button ghost small" type="button" data-delete="${job.id}" title="Delete"><svg class="icon"><use href="#i-trash"/></svg></button>`}</td></tr>`).join("")}</tbody>`;
     for (const button of $$("[data-delete]", $("#gr-recent"))) button.addEventListener("click", async () => {
       await fetchJSON(api(`jobs/${button.dataset.delete}`), { method: "DELETE" }).catch((error) => toast(error.message, "error"));
       void renderRecent();

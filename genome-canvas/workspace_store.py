@@ -57,7 +57,14 @@ class WorkspaceStore:
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    creator TEXT
+                );
+                -- deleted manual workspaces: the same name brings the same id (and its contents) back, so it also
+                -- brings back its creator, the account that may delete it
+                CREATE TABLE IF NOT EXISTS deleted_workspaces (
+                    id TEXT PRIMARY KEY,
+                    creator TEXT
                 );
                 CREATE TABLE IF NOT EXISTS hidden_home_workspaces (
                     id TEXT PRIMARY KEY,
@@ -82,6 +89,7 @@ class WorkspaceStore:
                     created_at TEXT NOT NULL,
                     loaded_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
+                    account TEXT,
                     PRIMARY KEY (root_id, path)
                 );
                 -- named groups of shared server files, listed for everyone; drawn as separate tracks or
@@ -96,10 +104,21 @@ class WorkspaceStore:
                     workspace_id TEXT,
                     workspace_name TEXT,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    account TEXT
                 );
                 """
             )
+            # databases from before 2026-12-22 (in place; a server that does not know the column is not disturbed).
+            # `creator`, `account`: the THOR account that made the row, NULL when nobody can be told
+            for table, column in (("workspaces", "creator"), ("shared_tracks", "account"), ("tracksets", "account")):
+                if column in [row["name"] for row in connection.execute("PRAGMA table_info({})".format(table))]:
+                    continue
+                try:
+                    connection.execute("ALTER TABLE {} ADD COLUMN {} TEXT".format(table, column))
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc):  # another process added it just now
+                        raise
         try:
             self.path.chmod(0o600)
         except OSError:
@@ -112,6 +131,7 @@ class WorkspaceStore:
             "name": row["name"],
             "kind": "manual",
             "createdAt": row["created_at"],
+            "creator": row["creator"],
         }
 
     def list_manual(self):
@@ -122,7 +142,7 @@ class WorkspaceStore:
             if self.cached_catalog is None or time.monotonic() >= self.catalog_expires:
                 with self.connect() as connection:
                     manual = connection.execute(
-                        "SELECT id, name, created_at FROM workspaces ORDER BY name COLLATE NOCASE"
+                        "SELECT id, name, created_at, creator FROM workspaces ORDER BY name COLLATE NOCASE"
                     ).fetchall()
                     hidden = connection.execute(
                         "SELECT id, name, hidden_at FROM hidden_home_workspaces ORDER BY name COLLATE NOCASE"
@@ -142,20 +162,22 @@ class WorkspaceStore:
     def get_manual(self, workspace_id):
         with self.connect() as connection:
             row = connection.execute(
-                "SELECT id, name, created_at FROM workspaces WHERE id = ?",
+                "SELECT id, name, created_at, creator FROM workspaces WHERE id = ?",
                 (str(workspace_id or ""),),
             ).fetchone()
         return self.public_workspace(row) if row else None
 
-    def create(self, value):
+    def create(self, value, creator=None):
+        """A manual workspace; `creator`: the THOR account that makes it (None: nobody that can be told)."""
         name = normalize_workspace_name(value)
         workspace_id = manual_workspace_id(name)
         now = utc_now()
         try:
             with self.connect() as connection:
+                before = connection.execute("SELECT creator FROM deleted_workspaces WHERE id = ?", (workspace_id,)).fetchone()
                 connection.execute(
-                    "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                    (workspace_id, name, now, now),
+                    "INSERT INTO workspaces(id, name, created_at, updated_at, creator) VALUES (?, ?, ?, ?, ?)",
+                    (workspace_id, name, now, now, before["creator"] if before else creator),
                 )
         except sqlite3.IntegrityError:
             raise WorkspaceError("A manual workspace with that name already exists")
@@ -164,6 +186,8 @@ class WorkspaceStore:
 
     def delete(self, workspace_id):
         with self.connect() as connection:
+            connection.execute("INSERT OR REPLACE INTO deleted_workspaces(id, creator)"
+                               " SELECT id, creator FROM workspaces WHERE id = ?", (workspace_id,))
             result = connection.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,))
         if not result.rowcount:
             raise WorkspaceError("Manual workspace was not found")
@@ -208,9 +232,10 @@ class WorkspaceStore:
             "createdAt": row["created_at"],
             "loadedAt": row["loaded_at"],
             "updatedAt": row["updated_at"],
+            "account": row["account"],
         }
 
-    def record_shared_track(self, root_id, path, name, file_format, kind, size, mtime, genome, workspace):
+    def record_shared_track(self, root_id, path, name, file_format, kind, size, mtime, genome, workspace, account=None):
         now = utc_now()
         workspace_name = (workspace or {}).get("name") or ""
         with self.connect() as connection:
@@ -220,11 +245,11 @@ class WorkspaceStore:
             if row is None:
                 connection.execute(
                     "INSERT INTO shared_tracks(root_id, path, name, format, kind, size, mtime, genomes, workspace_id,"
-                    " workspace_name, users, loads, created_at, loaded_at, updated_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                    " workspace_name, users, loads, created_at, loaded_at, updated_at, account)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
                     (root_id, path, name, file_format, kind, size, mtime, json.dumps([genome] if genome else []),
                      (workspace or {}).get("id"), workspace_name, json.dumps([workspace_name] if workspace_name else []),
-                     now, now, now),
+                     now, now, now, account),
                 )
                 return
             genomes = json.loads(row["genomes"] or "[]")
@@ -279,6 +304,11 @@ class WorkspaceStore:
         with self.connect() as connection:
             connection.executemany("DELETE FROM shared_tracks WHERE root_id = ? AND path = ?", list(keys))
 
+    def get_shared_track(self, root_id, path):
+        with self.connect() as connection:
+            row = connection.execute("SELECT * FROM shared_tracks WHERE root_id = ? AND path = ? AND hidden = 0", (root_id, path)).fetchone()
+        return self.public_shared_track(row) if row else None
+
     def hide_shared_track(self, root_id, path, workspace_id):
         with self.connect() as connection:
             row = connection.execute(
@@ -287,7 +317,7 @@ class WorkspaceStore:
             ).fetchone()
             if row is None:
                 raise WorkspaceError("This track is no longer on the shared list")
-            # files from views saved before the list existed have no owner: anyone may take them off
+            # files from views saved before the list existed have no owner workspace: whoever the server lets
             if row["workspace_id"] and row["workspace_id"] != workspace_id:
                 raise PermissionError("Only {} can take this track off the shared list".format(row["workspace_name"] or "its owner"))
             connection.execute("UPDATE shared_tracks SET hidden = 1 WHERE root_id = ? AND path = ?", (root_id, path))
@@ -307,6 +337,7 @@ class WorkspaceStore:
             "ownerName": row["workspace_name"],
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
+            "account": row["account"],
         }
 
     def list_tracksets(self):
@@ -319,8 +350,8 @@ class WorkspaceStore:
             row = connection.execute("SELECT * FROM tracksets WHERE id = ?", (trackset_id,)).fetchone()
         return self.public_trackset(row) if row else None
 
-    def save_trackset(self, trackset_id, values, workspace):
-        """Create a trackset, or change one (its owner only)."""
+    def save_trackset(self, trackset_id, values, workspace, account=None):
+        """Create a trackset (`account` makes it), or change one (its owner only)."""
         now = utc_now()
         members = json.dumps(values["members"], separators=(",", ":"))
         with self.connect() as connection:
@@ -328,9 +359,9 @@ class WorkspaceStore:
             if row is None:
                 connection.execute(
                     "INSERT INTO tracksets(id, name, description, mode, genome, members, workspace_id, workspace_name,"
-                    " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " created_at, updated_at, account) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (trackset_id, values["name"], values["description"], values["mode"], values["genome"], members,
-                     workspace["id"], workspace["name"], now, now),
+                     workspace["id"], workspace["name"], now, now, account),
                 )
             else:
                 if row["workspace_id"] != workspace["id"]:

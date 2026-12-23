@@ -411,7 +411,7 @@
   // A pasted gene list scored in every cell on the server (AUCell AUC, or Seurat AddModuleScore); the server cleans
   // and matches the names (case, quotes, separators). A score can be saved under a label: kept as a small file with
   // the dataset and opened again without computing.
-  interface SavedModule { id: string; name: string; method: string; assay: string; genes: string[]; missing: string[]; owner: string; ownerName?: string; created: number }
+  interface SavedModule { id: string; name: string; method: string; assay: string; genes: string[]; missing: string[]; owner: string; ownerName?: string; created: number; mayEdit?: boolean }
   // used / missing / converted are a bounded sample; nUsed / nMissing / nConverted are the full counts (absent from older servers)
   interface ModuleInfo { given: number; used: string[]; converted: Record<string, string>; missing: string[]; method: string; k?: number; controls?: number;
     nUsed?: number; nMissing?: number; nConverted?: number }
@@ -501,11 +501,10 @@
       const res = await fetch(`/hub/api/module-scores?base=${encodeURIComponent(v.slide.base)}`, { headers: headers() });
       savedModules = res.ok ? await res.json() : [];
     } catch { savedModules = []; }
-    const mine = workspace()?.id;
     const here = savedModules.filter((m) => m.assay === v.slide.assay.key || (v.slide.assays.length === 1));
     $('module-list').innerHTML = here.map((m) => `<li data-module="${esc(m.id)}"${m.id === selected ? ' class="on"' : ''}>
         <button type="button" class="pick" title="${esc(`${m.genes.length} genes: ${m.genes.join(', ')}${m.ownerName ? ` · saved by ${m.ownerName}` : ''}`)}">${esc(m.name)}<small>${esc(METHOD_LABEL[m.method] ?? m.method)} · ${m.genes.length} genes</small></button>
-        ${m.owner === mine ? `<button type="button" class="x" data-module-delete="${esc(m.id)}" title="Delete this saved score" aria-label="Delete">×</button>` : '<span></span>'}</li>`).join('');
+        ${m.mayEdit ? `<button type="button" class="x" data-module-delete="${esc(m.id)}" title="Delete this saved score" aria-label="Delete">×</button>` : '<span></span>'}</li>`).join('');
     // also offered with the numeric annotations
     const metric = $<HTMLSelectElement>('metric');
     metric.querySelector('optgroup[data-modules]')?.remove();
@@ -536,7 +535,8 @@
     if (del) {
       const m = savedModules.find((x) => x.id === del.dataset.moduleDelete);
       if (!m || !confirm(`Delete the saved score “${m.name}”?`)) return;
-      await fetch(`/hub/api/module-scores?base=${encodeURIComponent(v.slide.base)}&id=${encodeURIComponent(m.id)}`, { method: 'DELETE', headers: headers() });
+      const res = await fetch(`/hub/api/module-scores?base=${encodeURIComponent(v.slide.base)}&id=${encodeURIComponent(m.id)}`, { method: 'DELETE', headers: headers() });
+      if (!res.ok) { $('status').textContent = (await res.json().catch(() => ({}))).error ?? `Could not delete ${m.name}`; return; }
       if ($<HTMLSelectElement>('metric').value === `module:${m.id}`) clearValue();
       loadModules();
       return;

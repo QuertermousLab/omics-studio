@@ -555,6 +555,31 @@ class GreatHandler(BaseHTTPRequestHandler):
             return bool(self.identity and self.identity.get("admin"))
         return self.great.is_admin(workspace)  # no sign-in (a stand-alone GREAT): Genome Canvas workspaces decide
 
+    # Whose an analysis is (the owner's rule, 2026-12-22): the THOR account's that ran it (`account`, recorded here from
+    # the sign-in) and that of the workspace it is in (its Home's account or its creator; Genome Canvas tells the
+    # creator to this server only, and an unknown workspace is nobody's). Only they and administrators delete it.
+
+    def account(self):
+        """The THOR account signed in; None for the access password (whatever its label), internal calls, no sign-in."""
+        return self.identity.get("user") if self.identity and self.identity.get("method") == "account" else None
+
+    def may_delete(self, job, workspace):
+        if self.server.sign_in[0] is None or self.identity.get("admin") or self.identity.get("method") == "internal":
+            return True
+        owner = workspace and (workspace.get("name") if workspace.get("kind") == "home" else workspace.get("creator"))
+        return self.account() is not None and self.account() in (owner, job.get("account"))
+
+    def refuse_delete(self, job, workspace):
+        if self.identity.get("method") == "password":  # shared by many: deletes nothing
+            raise PermissionError("Sign in with your THOR account to delete an analysis")
+        who = [job["account"]] if job.get("account") else []
+        if workspace.get("kind") == "home" and workspace.get("name") not in who:
+            who.append(workspace.get("name"))
+        elif workspace.get("creator") and workspace["creator"] not in who:
+            who.append("the creator of workspace {}".format(workspace.get("name")))
+        raise PermissionError("Only {} can delete this analysis".format(
+            "{} or an administrator".format(", ".join(who)) if who else "an administrator"))
+
     def handle_api(self, method, route, query):
         q = lambda name, default="": query.get(name, [default])[0]
         great = self.great
@@ -600,7 +625,11 @@ class GreatHandler(BaseHTTPRequestHandler):
             else:
                 self.send_json(great.status())
         elif route == "jobs" and method == "GET":
-            self.send_json({"jobs": great.jobs_of(owner)})
+            jobs = great.jobs_of(owner)
+            for job in jobs:
+                job["mayDelete"] = self.may_delete(job, workspace)
+                job.pop("account", None)
+            self.send_json({"jobs": jobs})
         elif route == "jobs" and method == "POST":
             fields = great_service.parse_form(self.headers.get("Content-Type"), self.read_body())
             fg, fg_label = self.input(fields, "fg")
@@ -613,13 +642,15 @@ class GreatHandler(BaseHTTPRequestHandler):
                     raise great_tools.InputError("Give the background regions, or choose the whole genome")
             job = great.submit(fields.get("assembly", "hg38"), fg, bg, fields, self.client(), owner, "web",
                                fields.get("fgName") or fg_label, fields.get("bgName") or bg_label,
-                               version=fields.get("version") or q("version"))
+                               version=fields.get("version") or q("version"), account=self.account())
             self.send_json({"job": great_service.public_job(job)})
         elif route.startswith("jobs/"):
             parts = route.split("/")
             job = great.job(parts[1])
             rest = "/".join(parts[2:])
             if method == "DELETE" and not rest:
+                if workspace and job.get("owner") == owner and not self.may_delete(job, workspace):
+                    self.refuse_delete(job, workspace)
                 great.delete(job["id"], owner)
                 self.send_json({"deleted": job["id"]})
             elif not rest:
