@@ -16,6 +16,7 @@ import getpass
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import shlex
 import socket
@@ -49,6 +50,17 @@ def local_addresses():
 
 
 LOCAL = local_addresses()
+
+
+KEYS = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{12,}\b"
+                  r"|(?<=aws_secret_access_key)(?:\s|\\t)*[=:](?:\s|\\t)*[^\s\"\\]+|(?<=aws_session_token)(?:\s|\\t)*[=:](?:\s|\\t)*[^\s\"\\]+"
+                  r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|(?=\")|\Z)", re.I | re.S)
+
+
+def hide_keys(text):
+    """text without AWS and SSH keys, for whatever goes to a page or an e-mail (JSON or plain): downloads without an
+    account use this service's keys, and a program's error message could quote one."""
+    return KEYS.sub(" (key hidden)", text)
 
 
 class RemoteError(Exception):
@@ -118,8 +130,9 @@ class Target:
             raise RemoteError("{}: {}".format(self.describe(), (err or out).strip()[-400:] or "exit {}".format(proc.returncode)))
         return proc.returncode, out, err
 
-    def put_files(self, folder, files, timeout=60):
-        """Create folder (mode 755) on the target and write files {name: (bytes, mode)} into it."""
+    def put_files(self, folder, files, timeout=60, private=False):
+        """Create folder (mode 755; private: 700, and the folder it is in too) on the target and write files
+        {name: (bytes, mode)} into it."""
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w") as tar:
             for name, (data, mode) in files.items():
@@ -129,7 +142,9 @@ class Target:
                 info.mtime = int(__import__("time").time())
                 tar.addfile(info, io.BytesIO(data))
         quoted = shlex.quote(folder)
-        self.run("umask 022 && mkdir -p {0} && chmod 755 {0} && tar -C {0} -xpf - --no-same-owner".format(quoted),
+        make = ("umask 077 && mkdir -p {0} && chmod 700 {1} {0}".format(quoted, shlex.quote(folder.rsplit("/", 1)[0])) if private
+                else "umask 022 && mkdir -p {0} && chmod 755 {0}".format(quoted))
+        self.run("{} && tar -C {} -xpf - --no-same-owner".format(make, quoted),
                  input=buffer.getvalue(), timeout=timeout, check=True)
 
 

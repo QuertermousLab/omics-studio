@@ -20,6 +20,9 @@ REPLICATE = re.compile(r"[_\-. ]*(?:rep(?:licate)?|bio|r|n)?[_\-. ]*\d+$", re.I)
 SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
+UNDETERMINED = "Undetermined"  # bcl-convert / bcl2fastq: the reads of no sample; listed, not chosen
+
+
 def safe_name(text, fallback="sample"):
     name = SAFE.sub("_", str(text)).strip("._-")
     return name[:80] or fallback
@@ -93,7 +96,7 @@ def group_bulk(files):
             name = g["prefix"]
             if base and g["prefix"].startswith(base) and len(base) >= 3 and len(items) == 1 and len(g["prefix"]) > len(base) + 12:
                 name = base  # long provider names (sample_library_flowcell): the folder is the sample
-            samples.append({"prefix": g["prefix"], "name": safe_name(name), "dir": folder, "r1": r1, "r2": r2,
+            samples.append({"prefix": g["prefix"], "name": safe_name(name), "include": g["prefix"] != UNDETERMINED, "dir": folder, "r1": r1, "r2": r2,
                             "paired": bool(r2) and len(r1) == len(r2), "size": g["size"], "lanes": len(r1),
                             "problem": None if (not r2 or len(r1) == len(r2)) else "R1 and R2 file counts differ"})
     # unique names
@@ -170,11 +173,13 @@ def group_10x(files):
             continue
         merged = any(MERGED.search(part) for part in folder.split("/")[-2:])
         key = library_key(m["prefix"])
-        g = groups.setdefault((key, merged), {"key": key, "merged": merged, "parts": [], "reads": set(), "size": 0, "files": 0})
+        g = groups.setdefault((key, merged), {"key": key, "merged": merged, "parts": [], "reads": set(), "size": 0, "files": 0, "index2": ""})
         part = {"dir": folder, "prefix": m["prefix"]}
         if part not in g["parts"]:
             g["parts"].append(part)
         g["reads"].add(m["read"].upper())
+        if m["read"].upper() == "I2":
+            g["index2"] = g["index2"] or f["path"]
         g["size"] += f["size"]
         g["files"] += 1
     out = []
@@ -187,8 +192,24 @@ def group_10x(files):
         out.append({"id": "x{}".format(i + 1), "key": g["key"], "prefix": ",".join(prefixes),
                     "name": run_name(g["key"] + ("_merged" if g["merged"] else "")), "dirs": dirs, "parts": g["parts"],
                     "reads": sorted(g["reads"]), "size": g["size"], "files": g["files"], "kind": kind,
-                    "merged": g["merged"], "runs": len(g["parts"])})
+                    "merged": g["merged"], "runs": len(g["parts"]), "include": g["key"] != UNDETERMINED,
+                    "index2": g["index2"] if kind == "gex" and "R2" in g["reads"] else ""})
     return out
+
+
+def check_index2(target, samples):
+    """bcl-convert names ATAC reads R1 / R2 with the cell barcode in I2 (mkfastq: R1 / R3 and R2), as it names a dual
+    index GEX library's: only the length of I2 tells them apart (16 or 24 bases against 10 or less). Looks at the first
+    read of one I2 file of each library not known as ATAC."""
+    ask = [s for s in samples if s.get("index2")][:200]
+    if ask:
+        code, out, err = target.run("for f in {}; do s=$(gzip -cd -- \"$f\" 2>/dev/null | sed -n '2{{p;q}}'); echo ${{#s}}; done".format(
+            " ".join(shlex.quote(s["index2"]) for s in ask)), timeout=90)
+        for s, n in zip(ask, out.split()):
+            if n.isdigit() and int(n) >= 16:
+                s["kind"] = "atac"
+    for s in samples:
+        s.pop("index2", None)
 
 
 LIBRARY_WORDS = re.compile(r"[_\-.]*(gex|atac|rna|arc|ge|ca|chromatin|expression)(?=[_\-.]|$)", re.I)
@@ -201,7 +222,7 @@ def pair_multiome(samples):
         return LIBRARY_WORDS.sub("", s.get("key") or s["prefix"]).strip("_-.") or s.get("key") or s["prefix"]
 
     def ranked(kind):
-        return sorted((s for s in samples if s["kind"] == kind), key=lambda s: s.get("merged", False))
+        return sorted((s for s in samples if s["kind"] == kind and s.get("include", True)), key=lambda s: s.get("merged", False))
     atac = ranked("atac")
     pairs, used, named = [], set(), set()
     for g in ranked("gex"):

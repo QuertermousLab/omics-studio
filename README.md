@@ -24,7 +24,7 @@ Canvas), in three parts:
 - **Omics Canvas for Mac** (`desktop/OmicsCanvasDesktop/`) — a native window for the three viewers,
   built like Genome Canvas Desktop.
 - **Omics Workbench** (`workbench/`, at `/workbench/`) — download sequencing data (delivery e-mails, FTP / SFTP / HTTPS,
-  s3://, GEO / SRA), run RNA-seq, ChIP-seq, CUT&RUN, CUT&Tag, ATAC-seq and Cell Ranger + Seurat with the lab's
+  s3://, GEO / SRA) to a storage of the server you choose, convert Illumina run folders to FASTQ (bcl-convert), run RNA-seq, ChIP-seq, CUT&RUN, CUT&Tag, ATAC-seq and Cell Ranger + Seurat with the lab's
   Pipelines-Wrappers on the server you choose (THOR, LOKI, FREYA, …), in the background with a live log and e-mail;
   administrators see every server's load ([workbench/README.md](workbench/README.md)). Its Mac app:
   `desktop/OmicsWorkbenchDesktop/`.

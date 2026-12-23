@@ -1,6 +1,7 @@
 // Jobs: the list, one job's page (state, live log, stop, files) and the QC threshold review of a Seurat QC job.
 
 import { $, $$, esc, fmtDuration, fmtTime, loadServers, me, seal, serverCard, stateChip, toast, wb } from './common';
+import { bclLink, bulkLink, singleCellLink } from './links';
 
 export interface Job {
   id: string; kind: string; title: string; owner: string; created: number; started: number | null; finished: number | null; server: string;
@@ -9,7 +10,12 @@ export interface Job {
   mail_error?: string | null; poll_error?: string | null; log_size?: number;
 }
 
-const KIND: Record<string, string> = { download: 'Download', bulk: 'Bulk', singlecell: 'Single cell' };
+interface Conversion {
+  samples: { id: string; reads: number; share: number; indexes: string[] }[]; undetermined: number; undetermined_share: number; warnings: string[]; hints: string[];
+  unknown: { index: string; index2: string; reads: number; share: number }[];
+}
+
+const KIND: Record<string, string> = { download: 'Download', bcl: 'BCL to FASTQ', bulk: 'Bulk', singlecell: 'Single cell' };
 const active = (s: string) => s === 'starting' || s === 'running' || s === 'cancelling';
 const elapsed = (j: Job) => fmtDuration((j.finished ?? Date.now() / 1000) - (j.started ?? j.created));
 
@@ -42,6 +48,7 @@ export function overviewPage(root: HTMLElement) {
       <p class="muted">Analysis on the lab's servers: download sequencing data, run the bulk and single-cell pipelines, and follow them here, in the Mac app or by e-mail.</p></header>
     <div class="tools wb-tools">
       <a class="card tool" href="/workbench/download/"><h3>Download data</h3><p>Delivery e-mails (Novogene, MedGenome…), FTP / SFTP / HTTPS links, s3:// buckets, GEO and SRA accessions.</p></a>
+      <a class="card tool" href="/workbench/bcl/"><h3>BCL to FASTQ</h3><p>Illumina run folders to FASTQ files per sample with bcl-convert; sample sheets, 10x indexes, a test on one tile.</p></a>
       <a class="card tool" href="/workbench/bulk/"><h3>Bulk sequencing</h3><p>RNA-seq with DESeq2, ChIP-seq, CUT&amp;RUN and CUT&amp;Tag with MACS2 and controls, ATAC-seq.</p></a>
       <a class="card tool" href="/workbench/single-cell/"><h3>Single cell</h3><p>Cell Ranger GEX, ATAC and multiome; Seurat with reviewed QC, clustering and label transfer.</p></a>
     </div>
@@ -63,9 +70,10 @@ export function overviewPage(root: HTMLElement) {
 // ------------------------------------------------------------------ one job
 
 export function jobPage(root: HTMLElement, id: string) {
-  let job: Job | null = null, offset = 0, follow = true, reviewShown = false;
+  let job: Job | null = null, offset = 0, follow = true, reviewShown = false, nextShown = false;
   root.innerHTML = `<header class="wb-head wb-jobhead" data-head><h1>Job</h1></header>
     <section class="card wb-card" data-summary></section>
+    <section class="card wb-card" data-next hidden></section>
     <section class="card wb-card" data-review hidden></section>
     <section class="card wb-card wb-logcard"><div class="wb-row"><h3>Log</h3><span class="muted small" data-logsize></span><span class="spacer"></span>
       <label class="wb-check small"><input type="checkbox" data-follow checked /> Follow</label>
@@ -133,8 +141,38 @@ export function jobPage(root: HTMLElement, id: string) {
         reviewShown = true;
         review(job);
       }
+      if (!nextShown && !active(job.state)) { nextShown = true; next(job); }
     } catch (err) { $('[data-summary]', root).innerHTML = `<p class="err">${esc((err as Error).message)}</p>`; }
   }
+  /** What can be done with a finished job's files; for a conversion, its summary first. */
+  async function next(j: Job) {
+    const box = $('[data-next]', root);
+    if (j.kind === 'download' && j.state === 'done' && j.params?.bcl_runs?.length) {
+      box.innerHTML = `<h3>Next</h3><p>This download holds ${j.params.bcl_runs.length === 1 ? 'an Illumina run folder' : 'Illumina run folders'} (BCL files):</p>
+        <div class="wb-row">${j.params.bcl_runs.slice(0, 10).map((r: string) => `<a class="btn btn--primary btn--sm" href="${esc(bclLink(r, j.server))}">Convert ${esc(r.split('/').pop()!)} to FASTQ</a>`).join('')}</div>`;
+      box.hidden = false;
+    }
+    if (j.kind !== 'bcl') return;
+    const again = `<a class="btn btn--light btn--sm" href="/workbench/bcl/?job=${esc(j.id)}">${j.params?.test && j.state === 'done' ? 'Back to the table, to convert the whole run' : 'Change the settings and convert again'}</a>`;
+    if (j.state !== 'done') { box.innerHTML = `<div class="wb-row">${again}</div>`; box.hidden = false; return; }
+    let s: Conversion | null = null;
+    try {
+      const res = await fetch(`/workbench/api/jobs/${j.id}/file?name=${encodeURIComponent(`.omics-workbench/${j.id}/bcl_summary.json`)}`);
+      if (res.ok) s = await res.json();
+    } catch { /* the log has the summary too */ }
+    const pct = (x: number) => `${(100 * x).toFixed(1)}%`;
+    const line = (name: string, reads: number, share: number, index: string, cls = '') => `<tr class="${cls}"><td class="mono">${esc(name)}</td><td class="mono small">${esc(index)}</td><td class="num">${reads.toLocaleString()}</td>
+      <td class="wb-bcl__share"><span class="wb-bar"><i style="width:${Math.min(100, 100 * share)}%"></i></span> ${pct(share)}</td></tr>`;
+    box.innerHTML = `<h3>${j.params?.test ? 'Result of the test on one tile' : 'Reads per sample'}</h3>
+      ${s ? `${[...s.warnings, ...s.hints].map((w) => `<p class="notice small">${esc(w)}</p>`).join('')}
+        <div class="table-wrap"><table class="table wb-table"><thead><tr><th>Sample</th><th>Index as read</th><th class="num">Read pairs</th><th>Share</th></tr></thead><tbody>
+          ${s.samples.map((x) => line(x.id, x.reads, x.share, x.indexes.join(' '), x.reads ? '' : 'wb-bcl__none')).join('')}${line('Undetermined', s.undetermined, s.undetermined_share, '', 'wb-bcl__und')}</tbody></table></div>
+        ${s.unknown.length ? `<details><summary class="small">Top unknown barcodes</summary><table class="table wb-table"><tbody>${s.unknown.map((u) => line('', u.reads, u.share, u.index + (u.index2 ? `+${u.index2}` : ''))).join('')}</tbody></table></details>` : ''}`
+        : '<p class="muted small">The summary is at the end of the log.</p>'}
+      <div class="wb-row">${j.params?.test ? '' : `<a class="btn btn--primary btn--sm" href="${esc(bulkLink(j.folder, j.server))}">Use in Bulk sequencing</a><a class="btn btn--primary btn--sm" href="${esc(singleCellLink(j.folder, j.server))}">Use in Single cell</a>`}${again}</div>`;
+    box.hidden = false;
+  }
+
   let reading = false;
   async function readLog() {
     if (reading) return;

@@ -30,6 +30,10 @@ Standard library only (Python 3.8+). The HTTP server (``workbench/server.py``) c
     rclone / aws for s3, lftp / OpenSSH sftp (through ``sshpass -e``) / ftplib for (s)ftp, urllib index pages
     for http(s).
 
+``needs(source, selection, options)`` and ``check_needs(target, needs)``
+    What a download needs of its server and account (one of the programs that can fetch this source; for s3 the AWS
+    profile), and the test of it there. ``plan`` returns the same ``needs``, and its script tests them first.
+
 ``plan(source, secrets, selection, dest, options)``
     The final paths (the preview the page shows) and the bash body of the download job.  The body runs under
     ``bash -Eeuo pipefail`` in the job wrapper (``jobs.py``), which exports the secrets as ``WB_SECRET_<NAME>``.
@@ -50,13 +54,24 @@ components instead (as ``wget --cut-dirs``), ``options["keep_levels"]`` keeps th
 ``levels`` argument of ``aws_download``).  GEO / SRA downloads go to ``<root>/fastq/`` and
 ``<root>/supplementary/`` with ``<root> = <dest>/[<subfolder>/]<accession>``.  No local path leaves ``<dest>``: a kept
 source folder or a listed path with ``..`` is refused.  ``options["no_links"]`` (the server sets it for downloads into
-shared folders) makes the script refuse to start when a symbolic link is on the way to, or inside, what it writes.
+shared folders) makes the script refuse to start when a symbolic link is on the way to, or inside, what it writes;
+``options["incoming"]`` (downloads without an account) makes it work in ``<root>/.wb-incoming`` (``WB_ROOT=.``; the server's
+lines before the script make and enter it) and give the files their names in the root at the end, never one that is taken;
+``options["elsewhere"]`` (the job runs on another server than the listing) keeps the delivery's own transport order, and
+``options["other_account"]`` words the notes for an account whose AWS profiles are not known here.
+
+Requests without an account of their own run in the service's account (``guarded``: ``options["guarded"]`` of ``plan``,
+``list_remote(guarded=True)``; the server decides, never the page).  They must not reach what that account can and the
+person cannot: see :func:`guard`.
 """
 
 import base64
 import ftplib
 import hashlib
 import html
+import http.client
+import inspect
+import ipaddress
 import json
 import os
 import posixpath
@@ -71,7 +86,7 @@ import urllib.parse
 import urllib.request
 
 __all__ = ["DEFAULT_BUCKETS", "parse_input", "geo_lookup", "list_remote", "plan", "destination_preview",
-           "public_source", "configure", "aws_profiles", "bucket_settings", "resolve_bucket_region"]
+           "public_source", "needs", "check_needs", "configure", "aws_profiles", "bucket_settings", "resolve_bucket_region"]
 
 USER_AGENT = "omics-workbench/1.0"
 SECRET_ENV_PREFIX = "WB_SECRET_"
@@ -80,6 +95,11 @@ SECRET_ENV_PREFIX = "WB_SECRET_"
 #: request to these entries updated with its settings' buckets (``{"profile": ..., "region": ...}``); unknown buckets
 #: use the ``default`` profile and the region AWS reports for the bucket.
 DEFAULT_BUCKETS = {}  # the lab's buckets are set in Admin → Workbench (state/workbench/settings.json, not in git)
+
+#: entries a listing keeps (rclone and aws list a bucket in one call; the others stop at the time limit before that)
+MAX_ENTRIES = 200000
+#: scp and curl copy one file per command: with more files than this, scp copies the folders and curl is left out
+PER_FILE_MAX = 5000
 
 DEFAULT_PORTS = {"sftp": 22, "ftp": 21, "ftps": 21, "http": 80, "https": 443, "s3": 443}
 
@@ -297,6 +317,158 @@ def _tcp_ok(host, port, timeout=8):
             return True
     except (OSError, ValueError):
         return False
+
+
+# --------------------------------------------------------------------------------------------- guarded requests
+
+#: ssh for guarded requests: the delivery's password only, never a key, agent, ticket, configuration file or open
+#: connection of the service's account (its key opens accounts on the other lab servers)
+GUARD_SSH_OPTS = ["-F", "/dev/null", "-oPubkeyAuthentication=no", "-oIdentitiesOnly=yes", "-oIdentityFile=none",
+                  "-oIdentityAgent=none", "-oHostbasedAuthentication=no", "-oGSSAPIAuthentication=no",
+                  "-oPreferredAuthentications=password,keyboard-interactive", "-oForwardAgent=no",
+                  "-oControlMaster=no", "-oControlPath=none", "-oProxyCommand=none"]
+#: variables that would lead the tools to the account's own settings (HOME, with .netrc and the rc files, is replaced)
+GUARD_UNSET = ("SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "LFTP_HOME", "WGETRC", "CURL_HOME",
+               "NETRC", "http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+               "FTP_PROXY", "ALL_PROXY", "NO_PROXY")
+
+
+def _vetted_addresses(host, port, lab=False):
+    """The host's addresses; PermissionError when one is this machine, link-local or (unless lab) not public."""
+    out = []
+    for info in socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        inside = ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
+        if not inside:
+            try:  # only an address of this machine can be bound
+                with socket.socket(socket.AF_INET if ip.version == 4 else socket.AF_INET6, socket.SOCK_DGRAM) as s:
+                    s.bind((str(ip), 0))
+                inside = True
+            except OSError:
+                pass
+        if inside:
+            raise PermissionError("%s is this server itself: downloads without an account cannot use it" % host)
+        if not lab and (not ip.is_global or ip.is_reserved):
+            raise PermissionError("%s is not a public address (%s): downloads without an account use http(s) and "
+                                  "ftp only from public ones" % (host, ip))
+        out.append((str(ip), int(port)))
+    return out
+
+
+def _vetted_connection(address, timeout=60, *_):
+    """socket.create_connection to a public address only: the address that was checked is the one connected to."""
+    error = OSError("%s has no address" % address[0])
+    for addr in _vetted_addresses(*address):
+        try:
+            return socket.create_connection(addr, timeout)
+        except OSError as failed:
+            error = failed
+    raise error
+
+
+def _guard_proxy(port_file):
+    """An HTTP proxy on a free loopback port (written to port_file) that connects to public addresses only, so that
+    neither a redirect nor a changed DNS answer takes wget, curl or lftp inside. It ends with the job's script."""
+    import socketserver
+    import threading
+
+    class Handler(socketserver.StreamRequestHandler):
+        rbufsize = 0
+
+        def handle(self):
+            words = self.rfile.readline(65536).decode("latin-1").split()
+            head = []
+            while True:
+                line = self.rfile.readline(65536)
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                if not line.lower().startswith((b"proxy-", b"connection:", b"keep-alive:")):
+                    head.append(line)
+            try:
+                method, target, version = words
+                url = urllib.parse.urlsplit("//" + target if method == "CONNECT" else target)
+                if method != "CONNECT" and url.scheme != "http":
+                    raise PermissionError("only http and https addresses are allowed here")
+                up = _vetted_connection((url.hostname, url.port or 80))
+            except (OSError, ValueError) as error:
+                print("Refused or failed: %s (%s)" % (" ".join(words[:2])[:300], error), flush=True)
+                answer = b"403 Refused" if isinstance(error, PermissionError) else b"502 No connection"  # 502: tried again
+                self.wfile.write(b"HTTP/1.1 " + answer + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            with up:
+                up.settimeout(900)
+                if method == "CONNECT":
+                    self.wfile.write(b"HTTP/1.1 200 Connected\r\n\r\n")
+                else:
+                    path = (url.path or "/") + ("?" + url.query if url.query else "")
+                    up.sendall(("%s %s HTTP/1.1\r\n" % (method, path)).encode("latin-1") + b"".join(head) +
+                               b"Connection: close\r\n\r\n")
+                    with up.makefile("rb", 0) as answer:  # one request per connection: say so also for old servers
+                        self.wfile.write(answer.readline(65536) + b"Connection: close\r\n")
+                threading.Thread(target=self.copy, args=(self.connection, up), daemon=True).start()
+                self.copy(up, self.connection)
+
+        @staticmethod
+        def copy(a, b):
+            try:
+                while True:
+                    data = a.recv(1 << 20)
+                    if not data:
+                        break
+                    b.sendall(data)
+                b.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def follow(parent):
+        while os.getppid() == parent:
+            time.sleep(2)
+        os._exit(0)
+
+    socketserver.ThreadingTCPServer.daemon_threads = True
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=follow, args=(os.getppid(),), daemon=True).start()
+    with open(port_file, "w") as handle:
+        handle.write("%d\n" % server.server_address[1])
+    server.serve_forever()
+
+
+# read now, with the code that is running: the file may be edited later
+GUARD_PROXY_PY = ("import ipaddress, os, socket, sys, time, urllib.parse\n" +
+                  "\n".join(inspect.getsource(f) for f in (_vetted_addresses, _vetted_connection, _guard_proxy)) +
+                  "\n_guard_proxy(sys.argv[1])\n")
+
+
+def guard(source, secrets):
+    """{transport index: why} of what a guarded request may not use; PermissionError when nothing is left.
+
+    ssh needs the delivery's password (without one the service account's keys would log in); http(s) and ftp(s) go to
+    public addresses only (this server's own services trust it, and the lab's network is not a data source); sftp also
+    to the lab's network, being the person's own login there."""
+    refused = {}
+    transports = source.get("transports") or [] if source.get("kind") in ("remote", "url") else []
+    for i, t in enumerate(transports):
+        ssh = t["scheme"] == "sftp"
+        try:
+            if ssh and not _secret_for(t, secrets):
+                raise PermissionError("this address has no password in it: give the delivery's password, or your own "
+                                      "account and password to use your SSH keys")
+            _vetted_addresses(t["host"], t["port"] or _default_port(t["scheme"]), lab=ssh)
+        except PermissionError as error:
+            refused[i] = "%s: %s" % (_transport_text(t), error)
+        except (OSError, ValueError):
+            refused[i] = "%s: no server of this name was found" % _transport_text(t)
+    if refused and len(refused) == len(transports):
+        raise PermissionError("; ".join(refused.values()))
+    return refused
+
+
+def _tool_env(t):
+    """The environment of a listing tool (guarded: without the account's own settings, passwords and agent)."""
+    if not t.get("guarded"):
+        return dict(os.environ)
+    return dict({k: v for k, v in os.environ.items() if k not in GUARD_UNSET}, HOME="/nonexistent")
 
 
 # --------------------------------------------------------------------------------------------- parse_input
@@ -825,7 +997,8 @@ def _s3_source(bucket, key, warnings):
     profile, region = conf["profile"], conf["region"]
     profiles = aws_profiles()
     if profile not in profiles:
-        warnings.append("AWS profile '%s' (for bucket %s) is not in ~/.aws/credentials; add it before downloading"
+        warnings.append("AWS profile '%s' (for bucket %s) is not in ~/.aws/credentials of the account Omics Workbench "
+                        "itself uses: the files cannot be listed here, and a download needs it in the account it runs in"
                         % (profile, bucket))
     if not conf["known"]:
         warnings.append("Bucket %s is not in the bucket table: using profile '%s' and the bucket's own region"
@@ -1003,9 +1176,9 @@ def _gsm_of(row):
     return None
 
 
-def _http_index(url, timeout, auth=None):
+def _http_index(url, timeout, auth=None, guarded=False):
     """Parse an Apache / nginx index page -> [(absolute URL, is_dir, approx bytes)]."""
-    body = _open_url(url, timeout, auth)[0].decode("utf-8", "replace")
+    body = _open_url(url, timeout, auth, guarded=guarded)[0].decode("utf-8", "replace")
     return _parse_index(body, url)
 
 
@@ -1207,19 +1380,41 @@ def geo_lookup(accession, timeout=30):
 
 # --------------------------------------------------------------------------------------------- list_remote
 
-def _open_url(url, timeout, auth=None, method="GET"):
+class _VettedOpen:
+    """For urllib's handlers: connections (also of redirects) to public addresses only."""
+
+    def do_open(self, http_class, req, **kwargs):
+        def connection(*args, **kw):
+            conn = http_class(*args, **kw)
+            conn._create_connection = _vetted_connection
+            return conn
+        return super().do_open(connection, req, **kwargs)
+
+
+class _VettedHTTP(_VettedOpen, urllib.request.HTTPHandler):
+    pass
+
+
+class _VettedHTTPS(_VettedOpen, urllib.request.HTTPSHandler):
+    pass
+
+
+def _open_url(url, timeout, auth=None, method="GET", guarded=False):
     """urllib GET/HEAD with optional basic auth (sent only to the original host). Returns (body, headers, url)."""
     host = urllib.parse.urlsplit(url).hostname
 
     class Redirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if guarded and urllib.parse.urlsplit(newurl).scheme not in ("http", "https"):
+                raise PermissionError("redirected to an address that is not http(s)")
             new = super().redirect_request(req, fp, code, msg, headers, newurl)
             if new is not None and urllib.parse.urlsplit(newurl).hostname != host:
                 new.headers.pop("Authorization", None)
                 new.unredirected_hdrs.pop("Authorization", None)
             return new
 
-    opener = urllib.request.build_opener(Redirect)
+    opener = urllib.request.build_opener(Redirect, *((_VettedHTTP, _VettedHTTPS, urllib.request.ProxyHandler({}))
+                                                     if guarded else ()))
     headers = {"User-Agent": USER_AGENT}
     if auth and auth[0]:
         token = base64.b64encode(("%s:%s" % (auth[0], auth[1] or "")).encode()).decode()
@@ -1229,10 +1424,14 @@ def _open_url(url, timeout, auth=None, method="GET"):
         return (resp.read() if method == "GET" else b""), resp.headers, resp.geturl()
 
 
-def _run(cmd, env=None, timeout=40, stdin=None):
+def _run(cmd, env=None, timeout=40, stdin=None, partial=False):
+    """Run a listing tool. partial: at the time limit, what it has printed so far (returncode None)."""
     try:
         proc = subprocess.run(cmd, input=stdin, env=env, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
+        if partial and error.stdout:
+            text = error.stdout if isinstance(error.stdout, str) else error.stdout.decode("utf-8", "replace")
+            return subprocess.CompletedProcess(cmd, None, text[:text.rfind("\n") + 1], "%s timed out after %ds" % (cmd[0], timeout))
         raise DownloadError("%s timed out after %ss" % (cmd[0], timeout))
     except OSError as error:
         raise DownloadError("%s could not run: %s" % (cmd[0], error))
@@ -1252,7 +1451,11 @@ def _lftp_open_line(t, has_password):
     return " ".join(parts)
 
 
-def _lftp_settings(listing=False):
+def _lftp_settings(listing=False, guarded=False):
+    if guarded:  # a redirect could name file:// or sftp:// addresses: not followed (wget and curl follow http ones)
+        return _lftp_settings(listing) + ["set sftp:connect-program " +
+                                          _lftp_quote(" ".join(["ssh", "-a", "-x"] + GUARD_SSH_OPTS)),
+                                          "set xfer:max-redirections 0"]
     if listing:
         return ["set cmd:fail-exit yes", "set net:max-retries 2", "set net:timeout 15",
                 "set net:reconnect-interval-base 5", "set net:reconnect-interval-max 10",
@@ -1269,14 +1472,14 @@ LS_LINE = re.compile(r"^([dl-])[rwxsStT-]{9}\S*\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(.*)
 def _list_lftp(t, password, timeout, max_entries):
     if not shutil.which("lftp"):
         raise DownloadError("lftp is not installed")
-    lines = _lftp_settings(listing=True) + [_lftp_open_line(t, bool(password))]
+    lines = _lftp_settings(listing=True, guarded=t.get("guarded")) + [_lftp_open_line(t, bool(password))]
     target = t.get("path") or "."
     lines.append("find -l " + _lftp_quote(target))
     prefix = target.rstrip("/") + "/"
-    env = dict(os.environ)
+    env = _tool_env(t)
     if password:
         env["LFTP_PASSWORD"] = password
-    proc = _run(["lftp"], env=env, timeout=timeout, stdin="\n".join(lines) + "\n")
+    proc = _run(["lftp"], env=env, timeout=timeout, stdin="\n".join(lines) + "\n", partial=True)
     entries = []
     for line in proc.stdout.splitlines():
         m = LS_LINE.match(line)
@@ -1299,13 +1502,14 @@ def _list_lftp(t, password, timeout, max_entries):
         if len(entries) >= max_entries:
             return entries, True
     if proc.returncode != 0 and not entries:
-        raise DownloadError("lftp: " + (proc.stderr.strip().splitlines() or ["exit %d" % proc.returncode])[-1])
-    return entries, False
+        raise DownloadError("lftp: " + (proc.stderr.strip().splitlines() or ["exit %s" % proc.returncode])[-1])
+    return entries, proc.returncode is None
 
 
-def _ssh_opts(port, has_password):
+def _ssh_opts(port, has_password, guarded=False):
     return ["-oPort=%d" % int(port or 22), "-oStrictHostKeyChecking=accept-new", "-oConnectTimeout=15",
-            "-oNumberOfPasswordPrompts=1", "-oBatchMode=%s" % ("no" if has_password else "yes")]
+            "-oNumberOfPasswordPrompts=1", "-oBatchMode=%s" % ("no" if has_password else "yes")] + \
+        (GUARD_SSH_OPTS if guarded else [])
 
 
 SFTP_LS = re.compile(r"^([dl-])[rwxsStT-]{9}\S*\s+\S+\s+\S+\s+\S+\s+(\d+)\s+\w{3}\s+\d+\s+[\d:]+\s+(.*)$")
@@ -1320,8 +1524,8 @@ def _list_sftp(t, password, timeout, max_entries):
     deadline = time.monotonic() + timeout
     level = [""]
     entries = []
-    env = dict(os.environ)
-    cmd = ["sftp"] + _ssh_opts(t["port"], bool(password)) + ["-b", "-", "%s@%s" % (t["user"], t["host"])
+    env = _tool_env(t)
+    cmd = ["sftp"] + _ssh_opts(t["port"], bool(password), t.get("guarded")) + ["-b", "-", "%s@%s" % (t["user"], t["host"])
                                                               if t.get("user") else t["host"]]
     if password:
         env["SSHPASS"] = password
@@ -1333,20 +1537,18 @@ def _list_sftp(t, password, timeout, max_entries):
         if remaining <= 1:
             return entries, True
         batch = "".join("-ls -la %s\n" % _esc_glob(base + ("/" + d if d else "")) for d in level)
-        proc = _run(cmd, env=env, timeout=remaining, stdin=batch)
+        asked = {_esc_glob(base + ("/" + d if d else "")): d for d in level}
+        proc = _run(cmd, env=env, timeout=remaining, stdin=batch, partial=True)
         if proc.returncode != 0 and not entries and "sftp>" not in proc.stdout:
             raise DownloadError("sftp: " + _redact((proc.stderr.strip().splitlines() or
-                                                    ["exit %d" % proc.returncode])[-1], {"p": password}))
+                                                    ["exit %s" % proc.returncode])[-1], {"p": password}))
         nxt = []
         current = None
         for line in proc.stdout.splitlines():
             if line.startswith("sftp> "):
                 current = None
                 arg = line[len("sftp> "):].split(None, 2)[-1] if len(line.split()) >= 3 else ""
-                for d in level:
-                    if _esc_glob(base + ("/" + d if d else "")) == arg:
-                        current = d
-                        break
+                current = asked.get(arg)
                 continue
             m = SFTP_LS.match(line)
             if not m or current is None:
@@ -1364,6 +1566,8 @@ def _list_sftp(t, password, timeout, max_entries):
                 nxt.append(rel)
             if len(entries) >= max_entries:
                 return entries, True
+        if proc.returncode is None:
+            return entries, True
         level = nxt
     return entries, bool(level)
 
@@ -1423,7 +1627,8 @@ def _list_http(t, password, timeout, max_entries):
     deadline = time.monotonic() + timeout
     try:
         if not root.endswith("/"):
-            body, headers, final = _open_url(root, min(timeout, 30), auth, method="HEAD")
+            body, headers, final = _open_url(root, min(timeout, 30), auth, method="HEAD",
+                                             guarded=t.get("guarded"))
             ctype = headers.get("Content-Type", "")
             if "html" not in ctype:
                 size = headers.get("Content-Length")
@@ -1435,7 +1640,8 @@ def _list_http(t, password, timeout, max_entries):
                 return entries, True
             page = queue.pop(0)
             pages += 1
-            for url, is_dir, size in _http_index(page, min(30, max(1, deadline - time.monotonic())), auth):
+            for url, is_dir, size in _http_index(page, min(30, max(1, deadline - time.monotonic())), auth,
+                                                 t.get("guarded")):
                 rel = urllib.parse.unquote(urllib.parse.urlsplit(url).path[len(urllib.parse.urlsplit(root).path):])
                 rel = rel.rstrip("/")
                 if not rel or rel.split("/")[-1].startswith("index.html"):
@@ -1477,8 +1683,8 @@ def _list_s3(source, timeout, max_entries):
                     one = json.loads(proc.stdout or "[]")
                     if len(one) == 1 and not one[0].get("IsDir") and one[0].get("Path") == name:
                         rows = one
-            if rows is None:
-                proc = _run(base[:2] + ["-R", "--fast-list"] + base[2:], env=env, timeout=timeout)
+            if rows is None:  # 1,000 objects a page: a large delivery takes minutes
+                proc = _run(base[:2] + ["-R", "--fast-list"] + base[2:], env=env, timeout=max(timeout, 180))
                 if proc.returncode == 0:
                     rows = json.loads(proc.stdout or "[]")
             if rows is not None:
@@ -1499,7 +1705,7 @@ def _list_s3(source, timeout, max_entries):
         if region:
             cmd += ["--region", region]
         try:
-            proc = _run(cmd, env=env, timeout=timeout)
+            proc = _run(cmd, env=env, timeout=max(timeout, 180))
         except DownloadError as error:
             proc = None
             errors.append("aws: %s" % error)
@@ -1510,6 +1716,8 @@ def _list_s3(source, timeout, max_entries):
                 if not m:
                     continue
                 rel = m.group(2)[len(key) + 1:] if key else m.group(2)
+                if not rel or rel.endswith("/"):
+                    continue  # an empty object that stands for a folder
                 parts = rel.split("/")
                 for i in range(1, len(parts)):
                     d = "/".join(parts[:i])
@@ -1517,6 +1725,7 @@ def _list_s3(source, timeout, max_entries):
                         dirs.add(d)
                         entries.append({"path": d, "bytes": None, "dir": True})
                 entries.append({"path": rel, "bytes": int(m.group(1)), "dir": False})
+            entries.sort(key=lambda e: e["path"])
             return {"entries": entries[:max_entries], "truncated": len(entries) > max_entries,
                     "transport_used": "s3 (aws cli, profile %s)" % profile, "transport_index": 0, "errors": errors}
         if proc is not None:
@@ -1537,9 +1746,50 @@ def _secret_for(t, secrets):
     return (secrets or {}).get(ref) if ref else None
 
 
-def list_remote(source, secrets=None, timeout=40, max_entries=5000):
-    """Recursive listing of a source for the preview: entries relative to the source's folder."""
+def listing_totals(listing):
+    """{files, bytes, sized: whether every file's size is known, approx: sizes are rounded} of a listing."""
+    files = [e for e in listing.get("entries") or [] if not e["dir"]]
+    return {"files": len(files), "bytes": sum(e.get("bytes") or 0 for e in files), "sized": all(e.get("bytes") is not None for e in files),
+            "approx": any(e.get("bytes_approx") for e in files)}
+
+
+def listing_folder(listing, path, is_fastq, offset=0, limit=500):
+    """One folder of a listing for the page: {path, offset, total, entries: [{name, dir, files, bytes, fastq}]}, its
+    folders first (those with FASTQ files before the others) with what is below them, then its files; `limit` from
+    `offset` on. The entries are sorted by path, so what is below a folder is one stretch of them."""
+    entries = listing.get("entries") or []
+
+    def first(text):  # the first entry whose path is not before text (bisect has no key in Python 3.8)
+        lo, hi = 0, len(entries)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            lo, hi = (mid + 1, hi) if entries[mid]["path"] < text else (lo, mid)
+        return lo
+    path = path.strip("/")
+    below = entries[first(path + "/"):first(path + "0")] if path else entries  # "0" follows "/"
+    skip = len(path) + 1 if path else 0
+    folders, files = {}, []
+    for e in below:
+        name, deeper, _ = e["path"][skip:].partition("/")
+        fastq = 0 if e["dir"] else int(bool(is_fastq(e["path"])))
+        if deeper or e["dir"]:
+            f = folders.setdefault(name, {"name": name, "dir": True, "files": 0, "bytes": 0, "fastq": 0})
+            if not e["dir"]:
+                f["files"] += 1
+                f["bytes"] += e.get("bytes") or 0
+                f["fastq"] += fastq
+        else:
+            files.append({"name": name, "dir": False, "files": 1, "bytes": e.get("bytes"), "fastq": fastq})
+    rows = sorted(folders.values(), key=lambda f: (not f["fastq"], f["name"].lower())) + sorted(files, key=lambda f: f["name"].lower())
+    return {"path": path, "offset": offset, "total": len(rows), "entries": rows[offset:offset + limit]}
+
+
+def list_remote(source, secrets=None, timeout=40, max_entries=MAX_ENTRIES, guarded=False):
+    """Recursive listing of a source for the preview: entries relative to the source's folder, sorted by path. guarded: in the
+    service's account for someone who is not an administrator (see guard())."""
     secrets = dict(source.get("secrets") or {}, **(secrets or {}))
+    _validate_source(source, secrets)
+    refused = guard(source, secrets) if guarded else {}
     kind = source.get("kind")
     if kind == "s3":
         return _list_s3(source, timeout, max_entries)
@@ -1559,7 +1809,13 @@ def list_remote(source, secrets=None, timeout=40, max_entries=5000):
                "ftps": [("lftp", _list_lftp), ("ftplib", _list_ftplib)],
                "http": [("urllib", _list_http), ("lftp", _list_lftp)],
                "https": [("urllib", _list_http), ("lftp", _list_lftp)]}
+    if guarded:  # lftp would look the name up again; urllib connects to the address that was checked
+        listers = dict(listers, http=[("urllib", _list_http)], https=[("urllib", _list_http)])
     for index, t in enumerate(source.get("transports") or []):
+        if index in refused:
+            errors.append(refused[index])
+            continue
+        t = dict(t, guarded=guarded)
         label = _transport_text(t)
         if not _tcp_ok(t["host"], t["port"] or _default_port(t["scheme"])):
             errors.append("%s: cannot connect to %s port %s (blocked or down)" % (label, t["host"], t["port"]))
@@ -1593,8 +1849,10 @@ def _norm_dest(dest):
     return posixpath.normpath(dest)
 
 
-def _norm_rel(rel, what="a path"):
-    rel = _check_text(str(rel or ""), what).strip()
+def _norm_rel(rel, what="a path", typed=True):
+    """typed: by a person (blanks around it are dropped), not a name from a listing."""
+    rel = _check_text(str(rel or ""), what)
+    rel = rel.strip() if typed else rel
     rel = rel.strip("/")
     parts = [p for p in rel.split("/") if p not in ("", ".")]
     if any(p == ".." for p in parts):
@@ -1673,12 +1931,14 @@ def _selected_entries(entries, selection):
     if selection is None:
         return [e for e in entries if not e.get("dir")]
     out = []
-    sel = [_norm_rel(s if isinstance(s, str) else s.get("path", ""), "A selected path") for s in selection]
+    chosen = {_norm_rel(s if isinstance(s, str) else s.get("path", ""), "A selected path", typed=False) for s in selection}
     for e in entries:
         if e.get("dir"):
             continue
         p = e["path"]
-        if any(p == s or p.startswith(s + "/") or s == "" for s in sel):
+        while p and p not in chosen:  # the file, or a folder above it
+            p = p.rpartition("/")[0]
+        if p in chosen:
             out.append(e)
     return out
 
@@ -1695,15 +1955,16 @@ def destination_preview(source, dest, selection=None, options=None, entries=None
     entries = entries if entries is not None else options.get("entries")
     files, items = [], []
     if name:
-        files.append({"src": base, "dest": posixpath.join(root, name), "bytes": (entries or [{}])[0].get("bytes")
-                      if entries and len(entries) == 1 else None})
+        one = entries[0] if entries and len(entries) == 1 else {}
+        files.append({"src": base, "dest": posixpath.join(root, name), "bytes": one.get("bytes"),
+                      **({"bytes_approx": True} if one.get("bytes_approx") else {})})
         items.append({"rel": "", "dir": False, "local": posixpath.join(root, name)})
         return {"root": root, "files": files, "items": items}
     if selection:
+        kinds = {e["path"]: e["dir"] for e in entries or []}
         for s in selection:
-            rel = _norm_rel(s if isinstance(s, str) else s.get("path", ""), "A selected path")
-            known = next((e for e in entries or [] if e["path"] == rel), None)
-            is_dir = known["dir"] if known else (not _looks_like_file(rel) or
+            rel = _norm_rel(s if isinstance(s, str) else s.get("path", ""), "A selected path", typed=False)
+            is_dir = kinds[rel] if rel in kinds else (not _looks_like_file(rel) or
                                                  (not isinstance(s, str) and bool(s.get("dir"))))
             if not isinstance(s, str) and "dir" in s:
                 is_dir = bool(s["dir"])
@@ -1713,7 +1974,7 @@ def destination_preview(source, dest, selection=None, options=None, entries=None
     if entries:
         for e in _selected_entries(entries, selection):
             files.append({"src": base.rstrip("/") + "/" + e["path"], "dest": posixpath.join(root, e["path"]),
-                          "bytes": e.get("bytes")})
+                          "bytes": e.get("bytes"), **({"bytes_approx": True} if e.get("bytes_approx") else {})})
     else:
         for it in items:
             files.append({"src": base.rstrip("/") + ("/" + it["rel"] if it["rel"] else "/"),
@@ -1831,7 +2092,67 @@ def _sra_suffix(name, run):
 
 # --------------------------------------------------------------------------------------------- plan / scripts
 
+PROFILE_MISSING = ("not in ~/.aws/credentials of {user} on {server}: add a [{profile}] section with the bucket's key to that "
+                   "file there, or choose a server where the account has it")
+
+# what a download needs of the server and account it runs in: the check (check_needs) and the script use the same tests
+NEEDS_BASH = r'''
+# wb_why_not PROGRAM: why it cannot be used here (nothing when it can). rclone: the scripts name the remote on the
+# command line with its options (:s3,env_auth:), which rclone reads since 1.55
+wb_why_not() {
+  local v
+  if ! command -v "$1" >/dev/null 2>&1; then printf 'not installed'; return 0; fi
+  if [ "$1" = rclone ]; then
+    v=$(rclone version 2>/dev/null) || true
+    if [[ $v =~ v([0-9]+)\.([0-9]+) ]] && [ $((BASH_REMATCH[1] * 1000 + BASH_REMATCH[2])) -lt 1055 ]; then
+      printf 'too old (%s; 1.55 or later is needed)' "${BASH_REMATCH[0]}"
+    fi
+  fi
+  return 0
+}
+# wb_can PROGRAM...: whether all can be used; says which one cannot
+wb_can() {
+  local p why
+  for p in "$@"; do
+    why=$(wb_why_not "$p")
+    if [ -n "$why" ]; then printf 'Skipping %s: %s is %s on this server\n' "$1" "$p" "$why"; return 1; fi
+  done
+}
+# wb_has_profile NAME: an AWS profile of this account (only the section names are looked at)
+wb_has_profile() {
+  local f sed_name='s/^[[:space:]]*\[[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*\][[:space:]]*$/\1/p' names=""
+  f=${AWS_SHARED_CREDENTIALS_FILE:-$HOME/.aws/credentials}
+  if [ -r "$f" ]; then names=$(sed -n "$sed_name" "$f"); fi
+  f=${AWS_CONFIG_FILE:-$HOME/.aws/config}
+  if [ -r "$f" ]; then names=$names$'\n'$(sed -n "$sed_name" "$f" | sed 's/^profile[[:space:]]*//'); fi
+  case $'\n'$names$'\n' in *$'\n'"$1"$'\n'*) return 0 ;; esac
+  return 1
+}
+'''
+
 COMMON_BASH = r'''
+# wb_stop MESSAGE: end the job now (nothing has been written), the message as its last step
+wb_stop() { wb_step "Stopped: $*"; printf 'FAILED: %s\n' "$*" >&2; rm -rf -- "$WB_TMP"; exit 1; }
+# wb_need_program LABEL GROUP...: go on only when all programs of one GROUP (names with spaces between) can be used
+wb_need_program() {
+  local label=$1 group p why=""
+  shift
+  for group in "$@"; do
+    # shellcheck disable=SC2086
+    if wb_can $group >/dev/null; then return 0; fi
+  done
+  for p in $(printf '%s\n' $* | sort -u); do
+    if [ -n "$(wb_why_not "$p")" ]; then why="$why${why:+; }$p is $(wb_why_not "$p")"; fi
+  done
+  wb_stop "this download needs $label on $(hostname -s): $why"
+}
+# wb_need_profile NAME: go on only when the account has this AWS profile (or an access key in its environment)
+WB_ENV_KEYS=0
+wb_need_profile() {
+  if wb_has_profile "$1"; then return 0; fi
+  if [ -n "${AWS_ACCESS_KEY_ID:-}" ]; then echo "AWS profile '$1' is not in ~/.aws: using the access key of the environment"; WB_ENV_KEYS=1; return 0; fi
+  wb_stop "AWS profile '$1' is not in ~/.aws/credentials of $(whoami) on $(hostname -s): add a [$1] section with the bucket's key to that file there, or choose a server where the account has it"
+}
 wb_step() { printf '##WB step %s\n' "$*"; }
 wb_progress() { printf '##WB progress %s\n' "$1"; }
 wb_have() { command -v "$1" >/dev/null 2>&1; }
@@ -1927,6 +2248,12 @@ wb_fetch() {
   local dest=$1 bytes=$2 md5=$3 try url got
   shift 3
   mkdir -p -- "$(dirname -- "$dest")"
+  if [ -n "$WB_FINAL" ] && [ -n "$bytes" ] && [ ! -h "$WB_FINAL/$dest" ] && [ "$(wb_size "$WB_FINAL/$dest")" = "$bytes" ]; then
+    # an earlier run of this download finished it (or it is the same file: the md5 tells)
+    if [ -z "$md5" ] || wb_md5_ok "$WB_FINAL/$dest" "$md5"; then
+      printf 'already there: %s\n' "$WB_FINAL/${dest#./}"; echo "$dest" >> "$WB_TMP/kept"; return 0
+    fi
+  fi
   if [ -n "$bytes" ] && [ -f "$dest" ] && [ "$(wb_size "$dest")" = "$bytes" ]; then
     if [ -z "$md5" ] || [ "$WB_VERIFY_MD5" != 1 ] || wb_md5_ok "$dest" "$md5"; then
       printf 'already complete: %s\n' "$dest"; return 0
@@ -1952,6 +2279,7 @@ wb_fetch() {
     done
     sleep $((try * 20))
   done
+  printf '%s\n' "$dest" >> "$WB_TMP/incomplete"
   return 1
 }
 '''
@@ -2055,13 +2383,27 @@ WB_PY
 '''
 
 FINISH_BASH = r'''
+# wb_publish: a download without an account has worked in <root>/.wb-incoming; its files now get their names in the
+# root, never one that is taken (folders.py)
+wb_publish() {
+  [ -n "$WB_FINAL" ] || return 0
+  if [ "${WB_DONE:-1}" = 0 ]; then
+    echo "What has arrived is kept in $WB_FINAL/.wb-incoming: start the same download again to go on"; return 0
+  fi
+  : > "$WB_JOB_DIR/moving"  # ends the watch on the free space
+  trap '' USR1
+  wb_step "Moving the files to $WB_FINAL"
+  python3 -I "$WB_JOB_DIR/folders.py" "$WB_PUBLISH" "$WB_TMP" || wb_fail "not all files could be moved to $WB_FINAL"
+  cd /
+  WB_ROOT=$WB_FINAL
+}
 wb_finish() {
   local n size
   wb_unwatch
   wb_step "Summary"
   n=$(find "$WB_ROOT" -type f ! -path '*/.wb-*' ! -name '*.md5-mismatch' 2>/dev/null | wc -l)
   size=$(du -sh -- "$WB_ROOT" 2>/dev/null | cut -f1)
-  printf 'Destination: %s\nFiles there: %s, total size %s\n' "$WB_ROOT" "$n" "${size:-?}"
+  printf 'Destination: %s\nFiles there: %s, total size %s\n' "${WB_FINAL:-$WB_ROOT}" "$n" "${size:-?}"
   if [ "$n" = 0 ]; then wb_fail "nothing was downloaded (is the address or the selection right?)"; fi
   if [ -s "$WB_TMP/failed" ]; then
     printf 'Problems:\n'
@@ -2113,12 +2455,51 @@ def _link_guard(options, above, below):
     return out
 
 
+GUARD_BASH = r'''
+# run in the service's account for someone who gave no account: nothing of that account's (keys, agent, ~/.netrc, settings)
+export HOME="$WB_TMP/home"
+mkdir -p -- "$HOME"
+unset %s
+WB_SSH_OPTS+=(%s)
+WB_PROXY=http://127.0.0.1:9
+# wb_guard_proxy: http(s) goes through a proxy that connects to public addresses only (when it does not start: nowhere)
+wb_guard_proxy() {
+  local i
+  python3 -I -c %s "$WB_TMP/proxy" </dev/null &
+  for i in {1..100}; do if [ -s "$WB_TMP/proxy" ]; then WB_PROXY="http://127.0.0.1:$(cat "$WB_TMP/proxy")"; return 0; fi; sleep 0.1; done
+  echo "The proxy for http(s) downloads without an account did not start (is python3 installed?)"
+}
+'''
+
+
+def _incoming(preview, root):
+    """preview() with the paths a script of a download without an account uses: relative to the folder it works in,
+    <root>/.wb-incoming (account_less_start in server.py enters it)."""
+    def here(path):
+        return "." + path[len(root):]
+    files = {id(f): dict(f, dest=here(f["dest"])) for f in preview["files"]}
+    out = dict(preview, root=".", files=[files[id(f)] for f in preview["files"]])
+    if "items" in preview:
+        out["items"] = [dict(it, local=here(it["local"])) for it in preview["items"]]
+    if "runs" in preview:
+        out["runs"] = [dict(r, files=[dict(x, dest=here(x["dest"])) for x in r["files"]]) for r in preview["runs"]]
+    return out
+
+
+def _planned(preview):
+    """[[path below the root, bytes or None]] of the files whose names are known before the download."""
+    root = preview["root"].rstrip("/") + "/"
+    return [[f["dest"][len(root):], f.get("bytes") if not f.get("bytes_approx") else None]
+            for f in preview["files"] if not f.get("dir") and f["dest"].startswith(root)]
+
+
 def _header(source, root, options, secrets_used):
     lines = [
         "# Omics Workbench download: %s" % re.sub(r"[\r\n]", " ", str(source.get("label") or source.get("kind"))),
         "# Generated %s. This file holds no passwords: they come from WB_SECRET_* variables." %
         time.strftime("%Y-%m-%d %H:%M:%S"),
         "WB_ROOT=%s" % _q(root),
+        "WB_FINAL=%s" % _q(options.get("final_root") or ""),
         "WB_PARALLEL=%d" % max(1, int(options.get("parallel") or 4)),
         "WB_VERIFY_MD5=%d" % (0 if options.get("verify_md5") is False else 1),
         'WB_TMP=$(mktemp -d "${WB_JOB_DIR:-${TMPDIR:-/tmp}}/wb-download.XXXXXX")',
@@ -2128,7 +2509,80 @@ def _header(source, root, options, secrets_used):
     for name in secrets_used:
         lines.append(': "${%s%s:?the password (%s%s) was not passed to the job}"'
                      % (SECRET_ENV_PREFIX, name, SECRET_ENV_PREFIX, name))
-    return "\n".join(lines) + "\n" + COMMON_BASH
+    script = "\n".join(lines) + "\n" + NEEDS_BASH + COMMON_BASH
+    if options.get("guarded") and source.get("kind") in ("remote", "url"):
+        script += GUARD_BASH % (" ".join(GUARD_UNSET), " ".join(_q(o) for o in GUARD_SSH_OPTS), _q(GUARD_PROXY_PY))
+    return script
+
+
+def _any_of(alternatives):
+    """[["lftp"], ["sftp", "sshpass"]] -> "lftp or sftp with sshpass"."""
+    names = [" with ".join(group) for group in alternatives]
+    return ", ".join(names[:-1]) + " or " + names[-1] if len(names) > 1 else names[0]
+
+
+def _program_need(alternatives):
+    """A need of plan()["needs"]: one of the alternatives, each a list of programs used together, must be installed."""
+    out = []
+    for group in alternatives:
+        if group not in out:
+            out.append(group)
+    return [{"what": "program", "any": out}] if out else []
+
+
+def _needs_bash(needs):
+    """bash that ends the job at once, saying why, when its server or account lacks what the download needs."""
+    s = 'wb_step "Checking what this download needs here"\n' if needs else ""
+    for need in needs:
+        if need["what"] == "program":
+            s += "wb_need_program %s %s\n" % (_q(_any_of(need["any"])), " ".join(_q(" ".join(g)) for g in need["any"]))
+        else:
+            s += "wb_need_profile %s\n" % _q(need["profile"])
+    return s
+
+
+def needs(source, selection, options):
+    """plan()["needs"] without a destination: what the download needs on the server and in the account it runs in."""
+    if source.get("kind") in ("geo", "sra") and not (selection and ((options or {}).get("lookup") or source.get("lookup"))):
+        return _program_need([["wget"], ["curl"]])  # nothing chosen yet: whether a run needs sra-tools is not known
+    return plan(source, None, selection, "/", options)["needs"]
+
+
+def check_needs(target, needs_):
+    """Test needs on a server (a remote.Target), in the account's own environment as the job has it:
+    [{what, path, ok, detail}]. Of the AWS files only section names are looked at, there; no value leaves them."""
+    programs = sorted({p for n in needs_ if n["what"] == "program" for group in n["any"] for p in group})
+    lines = [NEEDS_BASH]
+    lines += ['printf "WBPROG\\t%%s\\t%%s\\t%%s\\n" %s "$(command -v %s)" "$(wb_why_not %s)"' % ((_q(p),) * 3) for p in programs]
+    for i, n in enumerate(needs_):
+        if n["what"] == "profile":
+            lines.append('if wb_has_profile %s; then echo "WBAWS\t%d\tyes"; elif [ -n "${AWS_ACCESS_KEY_ID:-}" ]; then echo "WBAWS\t%d\tkeys"; '
+                         'else echo "WBAWS\t%d\tno"; fi' % (_q(n["profile"]), i, i, i))
+    _code, out, _err = target.run("timeout 60 bash -ic %s 2>/dev/null </dev/null" % _q("\n".join(lines)), timeout=90)
+    found, aws = {}, {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if parts[0] == "WBPROG" and len(parts) > 3:
+            found[parts[1]] = (parts[2], parts[3])
+        elif parts[0] == "WBAWS" and len(parts) > 2:
+            aws[int(parts[1])] = parts[2]
+    results = []
+    for i, n in enumerate(needs_):
+        if n["what"] == "program":
+            usable = next((g for g in n["any"] if all(p in found and not found[p][1] for p in g)), None)
+            lacking = ["%s is %s" % (p, found[p][1] if p in found else "not known: the server did not answer the check")
+                       for p in programs if any(p in g for g in n["any"]) and not (p in found and not found[p][1])]
+            detail = ", ".join(found[p][0] for p in usable) if usable else "; ".join(lacking)
+            if usable and lacking:
+                detail += " (%s: not needed)" % "; ".join(lacking)
+            results.append({"what": "program", "path": _any_of(n["any"]), "ok": bool(usable), "detail": detail})
+        else:
+            state = aws.get(i)
+            results.append({"what": "AWS profile", "path": n["profile"], "ok": state in ("yes", "keys"), "detail": {
+                "yes": "in ~/.aws of %s" % target.user, "keys": "not in ~/.aws of %s: the access key of its environment is used" % target.user,
+                "no": PROFILE_MISSING.format(profile=n["profile"], user=target.user, server=target.server.get("name") or target.host),
+            }.get(state, "not known: the server did not answer the check")})
+    return results
 
 
 def _printf_file(path_expr, lines):
@@ -2163,34 +2617,43 @@ def _remote_join(t, rel):
     if not rel:
         return base
     if not base:
-        return rel
+        return "./" + rel if rel.startswith("-") else rel  # a name, never an option
     return base.rstrip("/") + "/" + rel
 
 
 def _transport_block(i, t, items, files, options, secret_ref):
-    """bash for one transport: command files and wb_try_<i> trying its tools in order. Returns (setup, function)."""
+    """bash for one transport: command files and wb_try_<i> trying its tools in order, those installed on the server it
+    runs on. Returns (setup, function, whether the method fits, [the programs of each way to run it])."""
     method = options.get("method") or "auto"
     tools = _methods_for(t["scheme"], method)
     scheme, user = t["scheme"], t.get("user") or ""
     sec = secret_ref or ""
-    setup, body = [], []
+    setup, body, ways = [], [], []
     label = _transport_text(t)
+
+    def attempt(programs, message, command):
+        ways.append(programs)
+        body.append("  if wb_can %s; then echo %s; %s && return 0; fi" % (" ".join(programs), message, command))
+
     parallel = max(1, int(options.get("parallel") or 4))
     body.append("wb_try_%d() {" % i)
     body.append("  # %s" % re.sub(r"[\r\n]", " ", label))
+    if t.get("guarded") and scheme in ("http", "https"):
+        body.append('  local -x http_proxy="$WB_PROXY" https_proxy="$WB_PROXY" ftp_proxy="$WB_PROXY"')
     for tool in tools:
         if tool == "lftp":
-            cmds = _lftp_settings() + [_lftp_open_line(t, bool(sec))]
+            cmds = _lftp_settings(guarded=t.get("guarded")) + [_lftp_open_line(t, bool(sec))]
             for it in items:
                 remote = _remote_join(t, it["rel"]) or "."
                 if it["dir"]:
-                    cmds.append("mirror -c --parallel=%d --use-pget-n=8 --verbose %s %s"
-                                % (parallel, _lftp_quote(remote), _lftp_quote(it["local"])))
+                    # -L: links in the delivery arrive as files; a link made here could lead the next tool elsewhere
+                    cmds.append("mirror -c --parallel=%d --use-pget-n=8 --verbose%s %s %s"
+                                % (parallel, " -L" if options.get("no_links") else "", _lftp_quote(remote), _lftp_quote(it["local"])))
                 else:
                     cmds.append("pget -c -n 8 %s -o %s" % (_lftp_quote(remote), _lftp_quote(it["local"])))
             setup.append(_printf_file('"$WB_TMP/t%d.lftp"' % i, cmds))
-            body.append('  echo "Trying lftp ($WB_TMP/t%d.lftp)"' % i)
-            body.append('  wb_retry 4 wb_lftp %s "$WB_TMP/t%d.lftp" && return 0' % (_q(sec) if sec else "''", i))
+            attempt(["lftp"], '"Trying lftp ($WB_TMP/t%d.lftp)"' % i,
+                    'wb_retry 4 wb_lftp %s "$WB_TMP/t%d.lftp"' % (_q(sec) if sec else "''", i))
         elif tool == "sftp":
             batch = []
             for it in items:
@@ -2202,9 +2665,8 @@ def _transport_block(i, t, items, files, options, secret_ref):
                     batch.append("get -a %s %s" % (_esc_glob(remote), _esc_glob(it["local"])))
             setup.append(_printf_file('"$WB_TMP/t%d.sftp"' % i, batch))
             target = ("%s@%s" % (user, t["host"])) if user else t["host"]
-            body.append('  echo "Trying OpenSSH sftp"')
-            body.append('  wb_retry 4 wb_sftp %d %s %s "$WB_TMP/t%d.sftp" && return 0'
-                        % (int(t["port"]), _q(sec) if sec else "''", _q(target), i))
+            attempt(["sftp"] + (["sshpass"] if sec else []), '"Trying OpenSSH sftp"',
+                    'wb_retry 4 wb_sftp %d %s %s "$WB_TMP/t%d.sftp"' % (int(t["port"]), _q(sec) if sec else "''", _q(target), i))
         elif tool == "scp":
             target = ("%s@%s" % (user, t["host"])) if user else t["host"]
             fn = ["wb_scp_%d() {" % i]
@@ -2230,8 +2692,7 @@ def _transport_block(i, t, items, files, options, secret_ref):
                                      _q(it["local"])))
             fn.append("}")
             setup.append("\n".join(fn) + "\n")
-            body.append('  echo "Trying scp (cannot resume a partly copied file)"')
-            body.append("  wb_retry 3 wb_scp_%d && return 0" % i)
+            attempt(["scp"] + (["sshpass"] if sec else []), '"Trying scp (cannot resume a partly copied file)"', "wb_retry 3 wb_scp_%d" % i)
         elif tool == "wget":
             fn = ["wb_wget_%d() {" % i]
             for it in items:
@@ -2252,8 +2713,7 @@ def _transport_block(i, t, items, files, options, secret_ref):
                                  _q(_http_url(t, remote, False))))
             fn.append("}")
             setup.append("\n".join(fn) + "\n")
-            body.append('  echo "Trying wget"')
-            body.append("  wb_retry 4 wb_wget_%d && return 0" % i)
+            attempt(["wget"], '"Trying wget"', "wb_retry 4 wb_wget_%d" % i)
         elif tool == "curl":
             todo = files or [it for it in items if not it["dir"]]
             if not todo or (not files and any(it["dir"] for it in items)):
@@ -2269,16 +2729,22 @@ def _transport_block(i, t, items, files, options, secret_ref):
                                            _q(f["local"]), _q(_http_url(t, remote, False))))
             fn.append("}")
             setup.append("\n".join(fn) + "\n")
-            body.append('  echo "Trying curl"')
-            body.append("  wb_retry 3 wb_curl_%d && return 0" % i)
+            attempt(["curl"], '"Trying curl"', "wb_retry 3 wb_curl_%d" % i)
     body.append("  return 1")
     body.append("}")
-    return "".join(setup), "\n".join(body) + "\n", bool(tools)
+    return "".join(setup), "\n".join(body) + "\n", bool(tools), ways
+
+
+def _complete(items, options):
+    """Whether the listing names every file of the items: not when it was cut and one of them is a folder."""
+    return bool(options.get("entries")) and not (options.get("truncated") and any(it["dir"] for it in items))
 
 
 def _remote_script(source, root, preview, options, secrets):
     items = preview["items"]
     entries = options.get("entries")
+    if not _complete(items, options):
+        entries = None  # the list was cut: file by file, the rest of a folder would be left out without a word
     files = []
     if entries and not source.get("is_file"):
         for e in _selected_entries(entries, options.get("_selection")):
@@ -2287,27 +2753,36 @@ def _remote_script(source, root, preview, options, secrets):
     elif items and not items[0]["dir"] and len(items) == 1:
         files = [{"rel": items[0]["rel"], "local": items[0]["local"], "bytes": None}]
     total = sum(f["bytes"] or 0 for f in files) if files else 0
-    transports = list(enumerate(source.get("transports") or []))
+    if len(files) > PER_FILE_MAX and any(it["dir"] for it in items):
+        files = []
+    transports = [(i, dict(t, guarded=bool(options.get("guarded")))) for i, t in enumerate(source.get("transports") or [])
+                  if i not in (options.get("_refused") or {})]
     pick = options.get("transport")
-    if isinstance(pick, int) and 0 <= pick < len(transports):
-        transports = [transports[pick]] + [x for x in transports if x[0] != pick]
-    used_secrets, blocks, tries = [], [], []
+    # the one that worked when the source was listed goes first, unless the job runs on another server (which may reach
+    # other hosts and ports): then the delivery's own order; each is probed there before it is used
+    if isinstance(pick, int) and not options.get("elsewhere"):
+        transports.sort(key=lambda x: x[0] != pick)  # it first, the others in their order
+    used_secrets, blocks, tries, ways = [], [], [], []
     for i, t in transports:
         ref = t.get("secret_ref") or ("PASSWORD" if t.get("has_password") else None)
         if ref and ref not in used_secrets:
             used_secrets.append(ref)
-        setup, fn, ok = _transport_block(i, t, items, files, options, ref)
+        setup, fn, ok, programs = _transport_block(i, t, items, files, options, ref)
         if not ok:
             continue
         blocks.append(setup + fn)
+        ways += programs
         tries.append((i, t))
     if not tries:
         raise ValueError("Method %r cannot be used with %s" % (options.get("method"),
                                                                ", ".join(t["scheme"] for _i, t in transports)))
-    script = _header(source, root, options, used_secrets) + VERIFY_BASH + FINISH_BASH
+    if not ways:
+        raise ValueError("curl copies files, not folders: list the files first (up to %d), or use another method" % PER_FILE_MAX)
+    needed = options.get("_python", []) + _program_need(ways)
+    script = _header(source, root, options, used_secrets) + _needs_bash(needed) + VERIFY_BASH + FINISH_BASH
     script += _link_guard(options, [root] + [it["local"] for it in items], [it["local"] for it in items])
     script += "\n".join(blocks)
-    script += "\nwb_step %s\n" % _q("Preparing " + root)
+    script += "\nwb_step %s\n" % _q("Preparing " + (options.get("final_root") or root))
     dirs = sorted({it["local"] if it["dir"] else posixpath.dirname(it["local"]) for it in items} | {root})
     script += "mkdir -p -- %s\n" % " ".join(_q(d) for d in dirs)
     script += 'wb_step "Checking which servers and ports answer"\n'
@@ -2316,6 +2791,8 @@ def _remote_script(source, root, preview, options, secrets):
         script += ('if wb_probe %s %d; then WB_UP_%d=1; echo %s; else WB_UP_%d=0; echo %s; fi\n'
                    % (_q(t["host"]), int(port), i, _q("reachable: " + _transport_text(t)), i,
                       _q("not reachable (port blocked?): " + _transport_text(t))))
+    if any(t["guarded"] and t["scheme"] in ("http", "https") for _i, t in tries):
+        script += "wb_guard_proxy\n"
     if total:
         script += 'wb_watch %d "$WB_ROOT" &\nWB_WATCH=$!\n' % total
     script += "WB_DONE=0\n"
@@ -2331,8 +2808,8 @@ def _remote_script(source, root, preview, options, secrets):
     script += "fi\nwb_unwatch\n"
     script += 'if [ "$WB_DONE" = 0 ]; then wb_fail "every transport and tool failed (see the messages above)"; fi\n'
     script += _verify_lines(items, root, options)
-    script += "wb_finish || exit 1\n"
-    return script, used_secrets
+    script += "wb_unwatch\nwb_publish\nwb_finish || exit 1\n"
+    return script, used_secrets, needed
 
 
 def _verify_lines(items, root, options):
@@ -2360,9 +2837,10 @@ def _s3_script(source, root, preview, options):
     items = preview["items"]
     selection = [it for it in items if it["rel"]]
     parallel = max(1, int(options.get("parallel") or 16))
-    s = _header(source, root, options, []) + VERIFY_BASH + FINISH_BASH
+    needed = options.get("_python", []) + _program_need([[tool] for tool in tools]) + [{"what": "profile", "profile": profile}]
+    s = _header(source, root, options, []) + _needs_bash(needed) + VERIFY_BASH + FINISH_BASH
     s += _link_guard(options, [root] + [it["local"] for it in items], [it["local"] for it in items])
-    s += "export AWS_PROFILE=%s\n" % _q(profile)
+    s += '[ "$WB_ENV_KEYS" = 1 ] || export AWS_PROFILE=%s\n' % _q(profile)
     if region:
         s += "WB_REGION=%s\n" % _q(region)
     else:
@@ -2383,9 +2861,9 @@ def _s3_script(source, root, preview, options):
               '--low-level-retries 20' % parallel)
     if source.get("is_file"):
         name = preview["items"][0]["local"]
-        rclone = ("wb_have rclone || return 127\n  rclone copyto %s %s %s 2>&1 | wb_rclone_progress"
+        rclone = ("wb_can rclone || return 127\n  rclone copyto %s %s %s 2>&1 | wb_rclone_progress"
                   % (_q(remote), _q(name), rflags))
-        aws = "wb_have aws || return 127\n  aws s3 cp %s %s --region \"$WB_REGION\" --only-show-errors" % (
+        aws = "wb_can aws || return 127\n  aws s3 cp %s %s --region \"$WB_REGION\" --only-show-errors" % (
             _q("s3://%s/%s" % (bucket, key)), _q(name))
     else:
         filt = ""
@@ -2399,14 +2877,14 @@ def _s3_script(source, root, preview, options):
             lines.append("- **")
             s += _printf_file('"$WB_TMP/filter.txt"', lines)
             filt = ' --filter-from "$WB_TMP/filter.txt"'
-            aws_filters = " --exclude '*'" + "".join(
-                " --include %s --include %s" % (_q(it["rel"]), _q(it["rel"] + "/*")) for it in selection)
-        rclone = ("wb_have rclone || return 127\n  rclone copy %s \"$WB_ROOT\" %s%s 2>&1 | wb_rclone_progress"
+            plain = [re.sub(r"([*?\[])", r"[\1]", it["rel"]) for it in selection]  # names, not patterns
+            aws_filters = " --exclude '*'" + "".join(" --include %s --include %s" % (_q(p), _q(p + "/*")) for p in plain)
+        rclone = ("wb_can rclone || return 127\n  rclone copy %s \"$WB_ROOT\" %s%s 2>&1 | wb_rclone_progress"
                   % (_q(remote), rflags, filt))
-        aws = ("wb_have aws || return 127\n  aws s3 sync %s \"$WB_ROOT\" --region \"$WB_REGION\" --only-show-errors%s"
+        aws = ("wb_can aws || return 127\n  aws s3 sync %s \"$WB_ROOT\" --region \"$WB_REGION\" --only-show-errors%s"
                % (_q("s3://%s/%s/" % (bucket, key) if key else "s3://%s/" % bucket), aws_filters))
     s += "wb_s3_rclone() {\n  %s\n}\nwb_s3_aws() {\n  %s\n}\n" % (rclone, aws)
-    s += "wb_step %s\nmkdir -p -- %s\n" % (_q("Preparing " + root), _q(root))
+    s += "wb_step %s\nmkdir -p -- %s\n" % (_q("Preparing " + (options.get("final_root") or root)), _q(root))
     s += 'wb_step "Checking the connection to S3"\n'
     s += ('if wb_probe "s3.$WB_REGION.amazonaws.com" 443; then echo "S3 reachable"; '
           'else echo "s3.$WB_REGION.amazonaws.com:443 did not answer; trying anyway"; fi\n')
@@ -2416,8 +2894,8 @@ def _s3_script(source, root, preview, options):
               % (_q("Downloading s3://%s/%s with %s" % (bucket, key, tool)), tool))
     s += 'if [ "$WB_DONE" = 0 ]; then wb_fail "rclone and aws s3 both failed (see above)"; fi\n'
     s += _verify_lines(items, root, options)
-    s += "wb_finish || exit 1\n"
-    return s
+    s += "wb_publish\nwb_finish || exit 1\n"
+    return s, needed
 
 
 SRA_BASH = r'''
@@ -2431,7 +2909,7 @@ wb_sra_dump() {
   work="$WB_ROOT/.wb-sra/$run"
   mkdir -p -- "$work/out"
   wb_retry 3 prefetch --max-size u --output-directory "$work" "$run" </dev/null || return 1
-  (cd -- "$work" && fasterq-dump --split-files --include-technical --threads "$WB_PARALLEL" --temp "$work" --outdir "$work/out" "$run" </dev/null) || return 1
+  (cd -- "$work" && fasterq-dump --split-files --include-technical --threads "$WB_PARALLEL" --temp . --outdir out "$run" </dev/null) || return 1
   for f in "$work/out/$run"*.fastq; do
     [ -e "$f" ] || continue
     base=${f##*/}; suf=${base#"$run"}; suf=${suf%.fastq}
@@ -2441,6 +2919,7 @@ wb_sra_dump() {
     mkdir -p -- "$(dirname -- "$dest")"
     mv -f -- "$f.gz" "$dest"
     printf 'converted from SRA: %s\n' "$dest"
+    printf '%s\n' "$dest" >> "$WB_TMP/complete"
   done
   rm -rf -- "$work"
   rmdir -- "$WB_ROOT/.wb-sra" 2>/dev/null || true
@@ -2456,7 +2935,15 @@ def _geo_script(source, root, preview, options):
     for f in files:
         for u in f.get("urls") or []:
             _check_text(u, "A URL")
-    s = _header(source, root, options, []) + FINISH_BASH + SRA_BASH
+    sra = ["prefetch", "fasterq-dump"]
+    sra_only = [r for r in preview.get("runs", []) if r["sra_only"]]
+    needed = _program_need([[sra[0], sra[1]]]) if sra_only else []
+    if method != "fasterq-dump" and any(f.get("urls") for f in files):
+        needed = _program_need([[m] for m in ("wget", "curl") if method in ("auto", m)]) + needed
+    elif method == "fasterq-dump" and not needed and preview.get("runs"):
+        needed = _program_need([sra])
+    needed = options.get("_python", []) + needed
+    s = _header(source, root, options, []) + _needs_bash(needed) + FINISH_BASH + SRA_BASH
     s += _link_guard(options, [root], [root])  # everything goes below <dest>/[<subfolder>/]<accession>
     if method == "wget":
         s += "wb_have() { [ \"$1\" != curl ] && command -v \"$1\" >/dev/null 2>&1; }\n"
@@ -2491,12 +2978,11 @@ wb_item() {
 }
 '''
     s += "WB_METHOD=%s\n" % _q(method)
-    s += "wb_step %s\nmkdir -p -- %s\n" % (_q("Preparing " + root), _q(root))
+    s += "wb_step %s\nmkdir -p -- %s\n" % (_q("Preparing " + (options.get("final_root") or root)), _q(root))
     dirs = sorted({posixpath.dirname(f["dest"]) for f in files})
     if dirs:
         s += "mkdir -p -- %s\n" % " ".join(_q(d) for d in dirs)
     # runs only in SRA: straight to fasterq-dump
-    sra_only = [r for r in preview.get("runs", []) if r["sra_only"]]
     for r in sra_only:
         s += "printf '%%s\\n' %s >> \"$WB_TMP/sra_runs\"\n" % _q(r["run"])
     probe_hosts = sorted({urllib.parse.urlsplit(u).hostname for f in files for u in (f.get("urls") or [])[:1]})
@@ -2535,11 +3021,14 @@ wb_item() {
   done < <(sort -u "$WB_TMP/sra_runs")
 fi
 '''
-    s += "wb_finish || exit 1\n"
-    return s
+    s += "wb_publish\nwb_finish || exit 1\n"
+    return s, needed
 
 
-def _validate_source(source):
+def _validate_source(source, secrets=None):
+    for value in (secrets or {}).values():
+        if re.search(r"[\r\n\0]", str(value or "")):  # it would add lines to curl's configuration
+            raise ValueError("The password contains a line break or NUL character")
     kind = source.get("kind")
     if kind == "s3":
         if not BUCKET_RE.match(source.get("bucket") or ""):
@@ -2556,6 +3045,8 @@ def _validate_source(source):
             t["port"] = int(t.get("port") or _default_port(t["scheme"]))
             for key in ("path", "user", "query"):
                 _check_text(t.get(key), "The " + key)
+                if key != "query" and str(t.get(key) or "").startswith("-"):  # the tools would take it for an option
+                    raise ValueError("The %s starts with '-': %r" % (key, t[key][:80]))
     elif kind in ("geo", "sra"):
         if not ACCESSION_RE.fullmatch(source.get("accession") or ""):
             raise ValueError("Invalid accession")
@@ -2565,9 +3056,10 @@ def _validate_source(source):
 
 def plan(source, secrets, selection, dest, options):
     """Final paths and the download script. See the module docstring for the options."""
-    _validate_source(source)
     options = dict(options or {})
     secrets = dict(source.get("secrets") or {}, **(secrets or {}))
+    _validate_source(source, secrets)
+    options["_refused"] = guard(source, secrets) if options.get("guarded") else {}
     method = options.get("method") or "auto"
     if method not in METHODS:
         raise ValueError("Unknown method %r (one of %s)" % (method, ", ".join(METHODS)))
@@ -2579,31 +3071,45 @@ def plan(source, secrets, selection, dest, options):
     notes = []
     preview = destination_preview(source, dest, selection, options)
     root = preview["root"]
+    shown, planned, final = preview, _planned(preview), root
+    sized = kind in ("geo", "sra") or _complete(preview["items"], options)  # else the sizes are of a part of the files
+    if options.get("truncated") and not sized:
+        notes.append("Only the first %d files were listed: the folders are downloaded whole, their size is not known"
+                     % sum(1 for e in options.get("entries") or [] if not e["dir"]))
+    if options.get("incoming") or (options.get("guarded") and kind in ("remote", "url")):
+        options["_python"] = _program_need([["python3"]])  # for the proxy, and folders.py
+    if options.get("incoming"):
+        # everything the tools write goes to <root>/.wb-incoming first; what the page shows stays
+        options["final_root"], preview, root = root, _incoming(preview, root), "."
     if kind in ("geo", "sra"):
-        script = _geo_script(source, root, preview, options)
+        script, needed = _geo_script(source, root, preview, options)
         missing = sum(1 for r in preview.get("runs", []) if r["sra_only"])
         if missing:
             notes.append("%d run(s) have no FASTQ in ENA: they are converted from SRA with prefetch + "
                          "fasterq-dump --split-files --include-technical (file names are predicted)" % missing)
-        notes.append("FASTQ files go to %s/fastq/, supplementary files to %s/supplementary/" % (root, root))
+        notes.append("FASTQ files go to %s/fastq/, supplementary files to %s/supplementary/" % (final, final))
         files = [{"src": f["src"], "dest": f["dest"], "bytes": f.get("bytes"), "md5": f.get("md5")}
-                 for f in preview["files"]]
+                 for f in shown["files"]]
         if not files:
             raise ValueError("Nothing to download for this selection")
-        return {"root": root, "files": files, "script": script, "secrets": {}, "notes": notes}
+        return {"root": final, "files": files, "script": script, "secrets": {}, "notes": notes, "needs": needed, "planned": planned, "sized": sized}
     if kind == "s3":
-        script = _s3_script(source, root, preview, options)
-        if source.get("profile_missing") or (source.get("profile") or "default") not in aws_profiles():
+        script, needed = _s3_script(source, root, preview, options)
+        if options.get("other_account"):
+            notes.append("The bucket is read with the AWS profile '%s' of the account the download runs in, on its server "
+                         "(Check tells whether it is there)" % (source.get("profile") or "default"))
+        elif source.get("profile_missing") or (source.get("profile") or "default") not in aws_profiles():
             notes.append("AWS profile '%s' is not in ~/.aws/credentials: the download will fail until it is added"
                          % (source.get("profile") or "default"))
         if not source.get("region"):
             notes.append("The bucket's region is looked up when the job starts")
         notes.append("Files are copied with rclone (as aws_download), then aws s3 sync if rclone fails")
-        return {"root": root, "files": preview["files"], "script": script, "secrets": {}, "notes": notes}
+        return {"root": final, "files": shown["files"], "script": script, "secrets": {}, "notes": notes, "needs": needed,
+                "planned": planned, "sized": sized}
     if kind not in ("remote", "url"):
         raise ValueError("Unknown source kind %r" % kind)
     opts = dict(options, _selection=selection)
-    script, used = _remote_script(source, root, preview, opts, secrets)
+    script, used, needed = _remote_script(source, root, preview, opts, secrets)
     out_secrets = {}
     for name in used:
         if not secrets.get(name):
@@ -2614,8 +3120,10 @@ def plan(source, secrets, selection, dest, options):
         notes.append("scp is the last resort: it cannot resume a partly copied file")
     if len(source.get("transports") or []) > 1:
         notes.append("Transports are tried in order: " + ", ".join(_transport_text(t) for t in source["transports"]))
+    notes += ["Left out: " + why for why in options["_refused"].values()]
     if not options.get("entries") and not source.get("is_file"):
         notes.append("The folder has not been listed: the preview shows the top folder only")
     notes.append("md5 sums are checked against md5 lists found in the delivery" if options.get("verify_md5")
                  is not False else "md5 verification is off")
-    return {"root": root, "files": preview["files"], "script": script, "secrets": out_secrets, "notes": notes}
+    return {"root": final, "files": shown["files"], "script": script, "secrets": out_secrets, "notes": notes, "needs": needed,
+            "planned": planned, "sized": sized}

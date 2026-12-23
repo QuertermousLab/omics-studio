@@ -330,7 +330,12 @@ def seurat_lines(p, runs, s):
     return ["mkdir -p {}".format(q(out)),
             "printf '%s\\n' {} > {}".format(" ".join(q(r) for r in rows), q("{}/samples.tsv".format(out))),
             "wb_step 'Seurat analysis ({})'".format("QC and proposed thresholds" if stage == "qc" else "full"),
-            "Rscript {} {}".format(q(str(SC_SCRIPT)), " ".join(q(a) for a in args))]
+            "Rscript \"$WB_JOB_DIR/{}\" {}".format(SC_SCRIPT.name, " ".join(q(a) for a in args))]
+
+
+def singlecell_files(p):
+    """Files the job needs in its folder: the analysis script (not every server sees this checkout)."""
+    return {SC_SCRIPT.name: SC_SCRIPT.read_text(encoding="utf-8")} if (p.get("seurat") or {}).get("run") else {}
 
 
 # ---------------------------------------------------------------------- checks
@@ -388,7 +393,6 @@ def singlecell_requirements(p, wrappers):
         tools = ["cellranger{}".format(int(p["rna_version"]))]
     s = p.get("seurat") or {}
     if s.get("run"):
-        need.append(("analysis script", str(SC_SCRIPT)))
         if s.get("ref"):
             need.append(("label reference", s["ref"]))
         tools.append("Rscript")
@@ -405,8 +409,11 @@ def check_paths(target, need, tools, inputs, output, shared=False):
         lines.append("if [ -r {0} ]; then echo 'input\t{1}\tok'; elif [ -e {0} ]; then echo 'input\t{1}\tunreadable'; "
                      "else echo 'input\t{1}\tmissing'; fi".format(q(path), i))
     if output:
-        lines.append("if mkdir -p {0} 2>/dev/null && [ -w {0} ] && t=$(mktemp -p {0} .wbcheck.XXXXXX 2>/dev/null); then rm -f \"$t\"; "
-                     "echo \"output\t0\tok\t$(df -Ph {0} | awk 'NR==2{{print $4}}')\"; else echo 'output\t0\tnot writable'; fi".format(q(output)))
+        # only creating a file tells: the lab's Synology NFSv4 servers (/nfs/Zeus, /nfs/boz) answer "[ -w ]" with no
+        # for folders where writing works. A failure shows the end of mkdir's or mktemp's message (the reason).
+        lines.append("if e=$(exec 2>&1; export LC_ALL=C; mkdir -p {0} && t=$(mktemp -p {0} .wbcheck.XXXXXX) || exit 1; rm -f \"$t\"; exit 0); then "
+                     "echo \"output\t0\tok\t$(df -Ph {0} | awk 'NR==2{{print $4 \"\\t\" $6}}')\"; "
+                     "else e=${{e##*: }}; e=${{e//[$'\\t\\r\\n']/ }}; echo \"output\t0\tnot writable${{e:+: ${{e:0:100}}}}\"; fi".format(q(output)))
     if tools:
         lines.append("timeout 60 bash -ic {} 2>/dev/null </dev/null".format(q(
             "for t in {}; do p=$(command -v \"$t\"); echo \"tool\t$t\t${{p:-missing}}\"; done".format(" ".join(q(t) for t in tools)))))
@@ -423,7 +430,7 @@ def check_paths(target, need, tools, inputs, output, shared=False):
         elif kind == "input":
             results.append({"what": "input", "path": inputs[int(parts[1])], "ok": parts[2] == "ok", "detail": parts[2]})
         elif kind == "output":
-            results.append({"what": "output folder", "path": output, "ok": parts[2] == "ok",
+            results.append({"what": "output folder", "path": output, "ok": parts[2] == "ok", "mount": parts[4] if len(parts) > 4 else "",
                             "detail": "writable, {} free".format(parts[3]) if parts[2] == "ok" and len(parts) > 3 else parts[2]})
         elif kind == "tool":
             results.append({"what": "program", "path": parts[1], "ok": parts[2] != "missing", "detail": parts[2]})

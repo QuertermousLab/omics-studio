@@ -12,11 +12,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
 
 import fastq  # noqa: E402
+import folders  # noqa: E402
 import jobs  # noqa: E402
 import pipelines  # noqa: E402
 import remote  # noqa: E402
@@ -263,37 +265,61 @@ class SharedDownloads(unittest.TestCase):
         self.assertFalse(server.shared_folder(""))
 
     def test_download_without_an_account(self):
-        if not self.app.servers.default()["host"] in remote.LOCAL:
-            self.skipTest("not on a configured server")
         dest = self.lab / "run1"
         script = "mkdir -p {0} && echo data > {0}/f.txt\n".format(dest)
         server.download = type("FakeDownload", (), {"plan": staticmethod(lambda *a: {"script": script, "root": str(dest), "files": []})})
         self.app.remember_source(self.guest, {"id": "s1", "kind": "https", "label": "example"})
         with self.assertRaises(PermissionError):
             self.app.download("run", {"source": "s1", "dest": str(self.home / "x")}, self.guest)
-        with self.assertRaises(PermissionError):
-            self.app.check({"kind": "download", "params": {"output": str(self.home / "x")}}, self.guest)
-        self.assertTrue(self.app.check({"kind": "download", "params": {"output": str(dest)}}, self.guest)["results"])
-        self.assertEqual(os.stat(str(dest)).st_mode & 0o777, 0o777)  # the check made the folder: shared too
-        job = self.app.jobs.get(self.app.download("run", {"source": "s1", "dest": str(dest)}, self.guest)["id"])
-        self.assertTrue(job["shared"])
-        self.assertEqual(job["owner"], "guest")
-        self.assertTrue(job["job_dir"].startswith(str(jobs.PRIVATE_RUNS)))  # not in the folder anyone can change
-        self.assertEqual(os.stat(str(jobs.PRIVATE_RUNS)).st_mode & 0o777, 0o700)
-        for _ in range(60):
-            if job["state"] == "running":
-                self.app.jobs.poll(job)
-            if job["state"] in ("done", "failed"):
-                break
-            time.sleep(0.5)
-        self.assertEqual(job["state"], "done", job.get("error"))
-        self.assertEqual(os.stat(str(dest / "f.txt")).st_mode & 0o777, 0o666)  # writable by everyone, as the folder
-        self.assertFalse((dest / ".omics-workbench").exists())
-        with self.assertRaises(PermissionError):
-            self.app.jobs.read_file(job, "f.txt")
+        self.assertFalse(self.app.check({"kind": "download", "params": {"output": str(self.home / "x")}}, self.guest)["ok"])
+        # a shared folder, but on this machine's own disk (test_remote_downloads.py runs such downloads for real)
+        with mock.patch("folders.open_mount", return_value=None):
+            with self.assertRaises(PermissionError):
+                self.app.download("run", {"source": "s1", "dest": str(dest)}, self.guest)
+        with mock.patch("folders.open_mount", return_value=str(self.lab)):
+            row = self.app.check({"kind": "download", "params": {"output": str(dest)}}, self.guest)["results"][0]
+        self.assertTrue(row["ok"] or "5 %" in row["detail"], row)
+        self.assertFalse(dest.exists())  # the check makes nothing: the download makes its folder itself
+        self.assertEqual(self.app.jobs.jobs, {})
+
+    def test_nothing_of_this_account_without_an_account(self):
+        """Whoever gives no account gets a download, not this service's SSH keys, inside network or shell."""
+        import download
+        admin = {"user": "boss", "admin": True}
+        dest = str(self.lab / "run3")
+        for text in ("sftp://labuser@10.20.30.40/home/labuser/private.txt", "http://127.0.0.1:8000/f.gz",
+                     "http://10.20.30.40/f.gz", "sftp://me:pw@127.0.0.1/x"):
+            src = download.parse_input(text)["sources"][0]
+            for who in (self.guest, admin):
+                self.app.remember_source(who, src)
+            # what the page sends cannot switch the checks off
+            req = {"source": src["id"], "dest": dest, "options": {"guarded": False, "_refused": {}, "no_links": False}}
+            with self.subTest(text), mock.patch.object(download, "_tcp_ok", return_value=False) as connected:
+                for action in ("list", "plan", "run"):
+                    with self.assertRaises(PermissionError):
+                        self.app.download(action, req, self.guest)
+                self.assertFalse(connected.called)
+                self.assertNotIn("wb_guard_proxy", self.app.download("plan", dict(req, account="guest", password="pw"), self.guest)["script"])
+                self.assertNotIn("wb_guard_proxy", self.app.download("plan", req, admin)["script"])
+                self.assertIsNone(self.app.download("list", req, admin)["transport_used"])
+                self.assertTrue(connected.called)
+        self.assertEqual(self.app.jobs.jobs, {})
+
+    def test_environment_lines_need_an_account(self):
+        """They are commands: in a shared download they would run in this service's account."""
+        made = []
+        with mock.patch.object(self.app.jobs, "create", side_effect=lambda *a, **k: made.append(k) or {"id": "x"}):
+            b = {"setup": "cat ~/.aws/credentials", "account": "guest", "password": "pw"}
+            self.app.start_job({"setup": b["setup"]}, self.guest, "download", "t", str(self.lab), "true", shared=True)
+            self.app.start_job(b, self.guest, "download", "t", str(self.lab), "true")
+        self.assertNotIn("cat", made[0]["setup"] + made[0]["job_setup"])
+        self.assertIn("cat", made[1]["setup"])
 
     def test_plans_stay_inside_the_destination(self):
         import download
+        patch = mock.patch.object(download, "guard", return_value={})  # no name lookups here
+        patch.start()
+        self.addCleanup(patch.stop)
         src = download.parse_input("http://example.org/../../delivery/")["sources"][0]
         self.app.remember_source(self.guest, src)
         dest = self.lab / "run2"
@@ -324,6 +350,72 @@ class SharedDownloads(unittest.TestCase):
         self.assertNotIn("lookup", seen)
         self.assertIs(seen["no_links"], True)
         self.assertEqual(self.app.jobs.jobs, {})
+
+
+class WritableFolders(unittest.TestCase):
+    """The lab's Synology NFSv4 servers answer access(W_OK) with "no" for folders where writing works: Check must try to
+    create a file, and the folder picker must not take that "no" for an answer."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.target = remote.Target({"name": "local", "host": "127.0.0.1"})
+
+    def tearDown(self):
+        for p in self.root.iterdir():
+            if p.is_dir():
+                p.chmod(0o755)
+        self.tmp.cleanup()
+
+    def check(self, folder):
+        results = pipelines.check_paths(self.target, [], [], [], str(folder))
+        self.assertEqual([(r["what"], r["path"]) for r in results], [("output folder", str(folder))])
+        return results[0]["ok"], results[0]["detail"]
+
+    def folder(self, name, mode):
+        p = self.root / name
+        p.mkdir()
+        p.chmod(mode)
+        return p
+
+    def test_check_does_not_ask_access(self):
+        seen = []
+
+        class Fake:
+            def run(self, command, timeout=60):
+                seen.append(command)
+                return 0, "", ""
+
+        pipelines.check_paths(Fake(), [], ["wget"], ["/d/in"], "/d/it's out", shared=True)
+        self.assertNotRegex(seen[0], r"(\[|test)\s+(!\s+)?-w\s")
+        self.assertEqual(bash_ok(seen[0]), (True, ""))
+
+    def test_check_writable_and_missing_folders(self):
+        for p in (self.folder("it's a folder: here", 0o755), self.root / "new" / "deeper"):  # a missing one is made
+            ok, detail = self.check(p)
+            self.assertTrue(ok, detail)
+            self.assertRegex(detail, r"^writable, \S+ free$")
+            self.assertEqual(os.listdir(str(p)), [])  # nothing left behind
+
+    def test_check_says_why(self):
+        (self.root / "file").write_text("")
+        self.assertEqual(self.check(self.root / "file" / "x"), (False, "not writable: Not a directory"))
+        if os.geteuid() == 0:
+            self.skipTest("root writes everywhere")
+        locked = self.folder("locked: a\tb", 0o555)
+        self.assertEqual(self.check(locked), (False, "not writable: Permission denied"))  # mktemp's reason
+        self.assertEqual(self.check(locked / "x" / "y"), (False, "not writable: Permission denied"))  # mkdir's
+        self.assertEqual(os.listdir(str(locked)), [])
+
+    def test_picker_note(self):
+        with mock.patch("folders.os.access", return_value=False):  # as on /nfs/Zeus
+            self.assertTrue(folders.looks_writable(self.folder("open", 0o777)))
+            self.assertTrue(folders.looks_writable(self.folder("own", 0o700)))
+            self.assertFalse(folders.looks_writable(self.folder("locked", 0o555)))
+            self.assertFalse(folders.looks_writable(self.folder("others", 0o577)))  # the owner's bits count, not the others'
+            self.assertFalse(folders.looks_writable(self.root / "missing"))
+            self.assertIs(folders.list_folder(str(self.root / "open"))["writable"], True)
+        self.assertEqual(os.listdir(str(self.root / "open")), [])  # browsing writes nothing
 
 
 class Fixes(unittest.TestCase):
@@ -405,6 +497,8 @@ class Fixes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.app.reference({"path": path}, self.admin)
         self.assertEqual(self.app.reference({"path": "/x/ref.RDS"}, self.admin), {"state": "none"})
+        with self.assertRaises(PermissionError):  # an .rds can carry code: never in this service's account for others
+            self.app.reference({"path": "/x/ref.rds", "start": True}, {"user": "guest", "admin": False})
 
     def test_buckets_from_the_settings(self):
         import download

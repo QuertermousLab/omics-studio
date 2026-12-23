@@ -38,6 +38,7 @@ LOG_CHUNK = 256 * 1024
 
 # job folders of downloads run in this service's account into shared folders: in this checkout's state (mode 700; the
 # checkout is not writable by others, unlike the shared folders), so nobody can swap their log, pid or scripts
+REMOTE_RUNS = ".omics-workbench/runs"  # the same on another server: in the home of the account set for it, mode 700
 PRIVATE_RUNS = Path(os.environ.get("OMICS_WORKBENCH_PRIVATE_RUNS") or Path(__file__).resolve().parents[1] / "state" / "workbench" / "runs")
 
 WRAPPER = r"""#!/bin/bash
@@ -53,7 +54,8 @@ if [ "${WB_LOGIN_ENV:-1}" = 1 ]; then
   # the account's environment as in an interactive shell (~/.bashrc returns early for scripts): PATH, conda, modules
   marker=0
   while IFS= read -r -d '' kv; do
-    if [ "$marker" = 0 ]; then [ "$kv" = "WB-ENV-START" ] && marker=1; continue; fi
+    # what the shell's start-up files print comes before the marker, in the same item
+    if [ "$marker" = 0 ]; then [[ "$kv" == *WB-ENV-START ]] && marker=1; continue; fi
     case "$kv" in BASH*|SHELLOPTS=*|PWD=*|OLDPWD=*|SHLVL=*|_=*|PS1=*|PS2=*|PROMPT_COMMAND=*|WB_*|TERM=*|HIST*|COLUMNS=*|LINES=*) ;;
       *=*) export "$kv" 2>/dev/null ;; esac
   done < <(timeout 60 bash -ic 'printf "WB-ENV-START\0"; env -0' 2>/dev/null </dev/null)
@@ -142,16 +144,19 @@ class Jobs:
         return remote.Target(server, job["account"] or None, password or self.passwords.get(job["id"]))
 
     def create(self, identity, kind, title, server_id, account, password, folder, body, extra_files=None,
-               secrets_env=None, setup="", email="", params=None, outputs=None, parent=None, shared=False, job_setup=""):
+               secrets_env=None, setup="", email="", params=None, outputs=None, parent=None, shared=False, job_setup="", home=None):
         """Record a job and start it in the background; returns the record. shared: a download into a shared folder,
         run in this service's account for someone who gave none; its job folder is then PRIVATE_RUNS/<id> (the shared
-        folders are writable by everyone, so a job folder there could be swapped for links to this account's files).
+        folders are writable by everyone, so a job folder there could be swapped for links to this account's files), or on
+        another server <home>/REMOTE_RUNS/<id> (home: of the account set for that server), removed with the record.
         setup: all environment lines of the job (setup.sh); job_setup: the ones given with this job (kept in the record,
         so a job continuing it, e.g. the Seurat analysis after the QC review, runs with them too)."""
         server = self.servers.get(server_id)
         jid = secrets.token_hex(6)
         folder = folder.rstrip("/")
-        if shared:
+        if shared and home:
+            job_dir = "{}/{}/{}".format(home.rstrip("/"), REMOTE_RUNS, jid)
+        elif shared:
             PRIVATE_RUNS.mkdir(parents=True, exist_ok=True)
             os.chmod(str(PRIVATE_RUNS), 0o700)
             job_dir = str(PRIVATE_RUNS / jid)
@@ -162,7 +167,7 @@ class Jobs:
                "auth": "password" if password else "key", "folder": folder, "job_dir": job_dir,
                "state": "starting", "step": "Starting", "progress": None, "pid": None, "exit_code": None,
                "started": None, "finished": None, "email": (email or "").strip(), "notified": False,
-               "params": params or {}, "outputs": outputs or [], "parent": parent, "error": None, "shared": bool(shared),
+               "params": params or {}, "outputs": outputs or [], "parent": parent, "error": None, "shared": bool(shared), "private_dir": bool(shared and home),
                "setup": job_setup or ""}
         files = {"run.sh": (WRAPPER.replace("@ID@", jid).replace("@TITLE@", re.sub(r"[\r\n]", " ", title)[:100]).encode(), 0o755),
                  "body.sh": (body.encode(), 0o755)}
@@ -191,7 +196,7 @@ class Jobs:
     def _start(self, job, files):
         try:
             target = self.target(job)
-            target.put_files(job["job_dir"], files)
+            target.put_files(job["job_dir"], files, private=bool(job.get("private_dir")))
             # only setsid goes to the background (not a subshell that would keep this command's output open)
             code, out, err = target.run("cd {} && {{ setsid nohup bash ./run.sh > log 2>&1 < /dev/null & echo $!; }}".format(
                 shlex.quote(job["job_dir"])), timeout=40)
@@ -205,8 +210,16 @@ class Jobs:
 
     # ---------------------------------------------------------------- following
 
+    def ran_here(self, job):
+        """Whether the job's server is this machine (its paths are then this machine's)."""
+        try:
+            return self.servers.get(job["server"])["host"].lower() in remote.LOCAL
+        except KeyError:
+            return False
+
     def readable_here(self, job):
-        """The job folder through this machine's file system (NFS), when it is the same folder."""
+        """The job folder through this machine's file system (NFS), when it is the same folder: its name is the job's
+        random id, so a run.sh there tells. Other paths of a job on another server may be other files here."""
         p = Path(job["job_dir"])
         try:
             return p / "run.sh" if (p / "run.sh").is_file() else None
@@ -216,9 +229,10 @@ class Jobs:
     def poll(self, job):
         """Refresh a running job's state from its folder."""
         script = ("cd {} 2>/dev/null || {{ echo gone; exit 0; }}; "
+                  # first whether it runs, then its exit code: a job that ends in between has written it
+                  "if [ -s pid ] && kill -0 \"$(cat pid)\" 2>/dev/null; then echo alive=1; else echo alive=0; fi; "
                   "printf 'exit=%s\\n' \"$(cat exit_code 2>/dev/null)\"; "
                   "printf 'finished=%s\\n' \"$(cat finished 2>/dev/null)\"; "
-                  "if [ -s pid ] && kill -0 \"$(cat pid)\" 2>/dev/null; then echo alive=1; else echo alive=0; fi; "
                   "printf 'size=%s\\n' \"$(stat -c %s log 2>/dev/null)\"; "
                   "grep -a '^##WB \\(step\\|progress\\)' log 2>/dev/null | tail -n 40").format(shlex.quote(job["job_dir"]))
         try:
@@ -236,6 +250,13 @@ class Jobs:
             return
         self.apply_status(job, out)
 
+    def account(self, job):
+        """The account a job runs in: the one given, else the one set for its server (as remote.Target)."""
+        try:
+            return job["account"] or self.servers.get(job["server"]).get("user") or remote.SERVICE_USER
+        except KeyError:  # the server has left the list
+            return job["account"] or remote.SERVICE_USER
+
     def open_here(self, job, path):
         """A file of the job opened through this machine's file system, or None. This service reads as its own account,
         so for a job in another account only what that account could show anyway is read here: no symbolic link, not a
@@ -246,7 +267,7 @@ class Jobs:
         except OSError:
             return None
         info = os.fstat(fd)
-        trusted = job["auth"] == "key" and (job["account"] or remote.SERVICE_USER) == remote.SERVICE_USER
+        trusted = job["auth"] == "key" and self.account(job) == remote.SERVICE_USER
         if not stat.S_ISREG(info.st_mode) or (not trusted and (info.st_uid == os.getuid() or not info.st_mode & stat.S_IROTH)):
             os.close(fd)
             return None
@@ -382,6 +403,8 @@ class Jobs:
     def remove(self, job):
         if job["state"] in ACTIVE | {"cancelling"}:
             raise ValueError("Stop the job before removing it from the list")
+        if job.get("shared"):
+            self.tidy(job)
         with self.lock:
             self.jobs.pop(job["id"], None)
             self.passwords.pop(job["id"], None)
@@ -389,6 +412,25 @@ class Jobs:
                 (self.dir / (job["id"] + ".json")).unlink()
             except OSError:
                 pass
+
+    def tidy(self, job):
+        """What a download without an account keeps for its next run goes with its record: its private folder on another
+        server, and the incomplete files in <root>/.wb-incoming (nobody else could delete them), unless another record
+        of the same root needs them. Only a folder of that name, owned by the job's account, entered before it is
+        emptied; the root only when nothing is left in it."""
+        commands, root = [], (job.get("params") or {}).get("root")
+        if job.get("private_dir") and job["job_dir"].endswith("/{}/{}".format(REMOTE_RUNS, job["id"])):
+            commands.append("rm -rf -- {}".format(shlex.quote(job["job_dir"])))
+        if root and job["state"] != "done" and not any(
+                j is not job and j["server"] == job["server"] and (j.get("params") or {}).get("root") == root for j in self.jobs.values()):
+            commands.append("if cd -P -- {0}/.wb-incoming 2>/dev/null && [ \"$(pwd -P)\" = {0}/.wb-incoming ] && [ -O . ]; then "
+                            "find . -mindepth 1 -delete; rmdir ../.wb-incoming; cd ..; rmdir {0} 2>/dev/null || true; fi".format(shlex.quote(root.rstrip("/"))))
+        try:
+            target = self.target(job)
+        except KeyError:
+            return  # its server has left the list
+        if commands:
+            target.run("; ".join(commands), timeout=120, check=True)
 
     def read_file(self, job, name, limit=2 * 2**20):
         """A file the job wrote (e.g. tables/qc_thresholds_proposed.tsv), relative to its output folder."""
@@ -398,7 +440,7 @@ class Jobs:
             # read as this service's account from a folder anyone can change: never
             raise PermissionError("This job's files are opened from the folder itself, not through Omics Workbench")
         path = job["folder"] + "/" + name
-        f = self.open_here(job, path)
+        f = self.open_here(job, path) if self.ran_here(job) or self.readable_here(job) else None
         if f is not None:
             with f:
                 if os.fstat(f.fileno()).st_size > limit:
@@ -441,7 +483,7 @@ class Jobs:
                 body += ["", "Log and details: " + link]
             body += ["", "Last lines of the log:", tail]
             send_mail(self.settings.get("mail") or {}, self.servers, job["email"],
-                      "[Omics Workbench] {} {}".format(job["title"][:80], word), "\n".join(body))
+                      "[Omics Workbench] {} {}".format(job["title"][:80], word), remote.hide_keys("\n".join(body)))
             self.update(job, mail_error=None)
         except Exception as error:  # noqa: BLE001 - shown on the job's page
             self.update(job, mail_error=str(error))

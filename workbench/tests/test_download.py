@@ -11,10 +11,12 @@ import http.server
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -478,6 +480,225 @@ class PathSafety(unittest.TestCase):
         g = download.plan(geo, {}, None, "/data/geo", {"lookup": GEO_FIXTURE, "no_links": True})["script"]
         self.assertIn("wb_no_link_below /data/geo/GSE100118", g)
         self.assertTrue(bash_syntax_ok(g)[0])
+
+
+class Guarded(unittest.TestCase):
+    """Requests in the service's account for someone who is not an administrator (see download.guard)."""
+
+    HOSTS = {"delivery.example.org": "93.184.216.34", "lab.example.org": "10.20.30.40", "loop.example.org": "127.0.0.1", "localhost": "127.0.0.1",
+             "loop6.example.org": "::1", "mapped.example.org": "::ffff:127.0.0.1", "meta.example.org": "169.254.169.254",
+             "zero.example.org": "0.0.0.0", "ula.example.org": "fd00::1", "cgnat.example.org": "100.64.0.1",
+             "ena.example.org": "2001:41d8::1"}
+
+    def setUp(self):
+        real = socket.getaddrinfo
+
+        def fake(host, port, *args, **kwargs):
+            if host in self.HOSTS or str(host).endswith(".example.org"):
+                if host not in self.HOSTS:
+                    raise socket.gaierror("unknown name")
+                host = self.HOSTS[host]
+            return real(host, port, *args, **dict(kwargs, flags=socket.AI_NUMERICHOST))
+        patch = mock.patch("socket.getaddrinfo", fake)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def plan(self, text, guarded=True, **options):
+        src, _ = only(text)
+        return download.plan(src, None, None, "/nfs/lab/x", dict(options, guarded=guarded, no_links=guarded))
+
+    def test_ssh_without_a_password_is_refused(self):
+        for text in ("sftp://labuser@10.20.30.40/data/x/private.txt", "sftp://labuser:@lab.example.org/data/",
+                     "sftp://lab.example.org/data/", "scp -P 22 labuser@10.20.30.40:/data/f.gz .",
+                     "scp -o ProxyJump=a@b -i ~/.ssh/id_rsa quanyi@lab.example.org:f.gz .", "sftp quanyi@lab.example.org"):
+            with self.subTest(text):
+                with self.assertRaisesRegex(PermissionError, "no password in it.*your own account"):
+                    self.plan(text)
+                with mock.patch.object(download, "_tcp_ok", side_effect=AssertionError("connected")), \
+                        self.assertRaisesRegex(PermissionError, "no password in it"):
+                    download.list_remote(only(text)[0], guarded=True)
+                self.assertIn("wb_sftp", self.plan(text, guarded=False)["script"])  # an own account, an administrator
+
+    def test_inside_addresses_are_refused(self):
+        for scheme in ("http", "https", "ftp", "ftps", "sftp"):
+            for host in ("loop.example.org", "loop6.example.org", "mapped.example.org", "meta.example.org",
+                         "zero.example.org", "127.0.0.1", "127.9.9.9", "localhost", "169.254.169.254"):
+                with self.subTest(scheme + host), self.assertRaises(PermissionError):
+                    self.plan("%s://me:pw@%s:8000/data/f.gz" % (scheme, host))
+        for host in ("lab.example.org", "ula.example.org", "cgnat.example.org", "10.0.0.1", "172.16.3.4", "192.168.1.1"):
+            for scheme in ("http", "https", "ftp", "ftps"):
+                with self.subTest(scheme + host), self.assertRaisesRegex(PermissionError, "not a public address"):
+                    self.plan("%s://%s/data/f.gz" % (scheme, host))
+        self.assertIn("http://127.0.0.1:8000/f.gz", self.plan("http://127.0.0.1:8000/f.gz", guarded=False)["script"])
+
+    def test_this_machines_own_addresses(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect(("93.184.216.34", 9))  # sends nothing: which address this machine uses
+            except OSError:
+                self.skipTest("no network")
+            own = s.getsockname()[0]
+        for scheme in ("http", "sftp"):
+            with self.assertRaisesRegex(PermissionError, "this server itself"):
+                self.plan("%s://me:pw@%s/f.gz" % (scheme, own))
+
+    def test_real_deliveries_are_untouched(self):
+        for text in ("sftp://me:pw@delivery.example.org:3022/data/", "sftp://me:pw@lab.example.org/data/",
+                     "https://me:pw@delivery.example.org/run/f.fastq.gz", "https://ena.example.org/f.fastq.gz",
+                     "ftp://delivery.example.org/pub/f.fastq.gz", S3_EXAMPLE):
+            with self.subTest(text):
+                a, b = self.plan(text), self.plan(text, guarded=False)
+                self.assertTrue(bash_syntax_ok(a["script"])[0])
+                self.assertEqual((a["root"], a["files"], a["secrets"], a["notes"]), (b["root"], b["files"], b["secrets"], b["notes"]))
+        src, _ = only("GSE100118")
+        texts = [download.plan(src, None, None, "/d", {"lookup": GEO_FIXTURE, "guarded": g})["script"] for g in (True, False)]
+        self.assertEqual(*[t.split("WB_ROOT=", 1)[1] for t in texts])
+
+    def test_only_some_transports_can_be_used(self):
+        good, bad = ({"scheme": "sftp", "host": "delivery.example.org", "port": 22, "path": "/d/", "user": "u",
+                      "has_password": True, "secret_ref": "PASSWORD"},
+                     {"scheme": "sftp", "host": "10.20.30.40", "port": 22, "path": "/d/", "user": "labuser",
+                      "has_password": False, "secret_ref": None})
+        for order, pick in (([good, bad], 1), ([bad, good], 0), ([bad, good], None)):
+            src = {"kind": "remote", "transports": order, "secrets": {"PASSWORD": "pw"}}
+            p = download.plan(src, None, None, "/d", {"guarded": True, "transport": pick})
+            self.assertNotIn("10.20.30.40", p["script"])
+            self.assertIn("delivery.example.org", p["script"])
+            self.assertTrue([n for n in p["notes"] if n.startswith("Left out: sftp://labuser@10.20.30.40")])
+            with mock.patch.object(download, "_tcp_ok", return_value=False) as asked:
+                listing = download.list_remote(src, guarded=True)
+            self.assertEqual([c[0][0] for c in asked.call_args_list], ["delivery.example.org"])
+            self.assertIn("no password in it", " ".join(listing["errors"]))
+
+    def test_ssh_commands_use_no_key(self):
+        """Also when the check above were passed over: what ssh makes of the options, in the listing and the script."""
+        text = "sftp://me:pw@delivery.example.org/data/"
+        script, own = self.plan(text)["script"], self.plan(text, guarded=False)["script"]
+        options = " ".join(download._q(o) for o in download.GUARD_SSH_OPTS)
+        self.assertIn("WB_SSH_OPTS+=(%s)" % options, script)
+        self.assertIn('set sftp:connect-program "ssh -a -x %s"' % " ".join(download.GUARD_SSH_OPTS), script)
+        self.assertLess(script.rindex("connect-program"), script.rindex("open --env-password"))
+        self.assertEqual(download._ssh_opts(22, True, True), download._ssh_opts(22, True) + download.GUARD_SSH_OPTS)
+        for plain in (own, " ".join(download._ssh_opts(22, True)), " ".join(download._lftp_settings(True))):
+            self.assertNotIn("PubkeyAuthentication", plain)
+            self.assertNotIn("connect-program", plain)
+        calls = []
+        with mock.patch.object(download, "_run", side_effect=lambda cmd, **kw: calls.append((cmd, kw)) or
+                               subprocess.CompletedProcess(cmd, 1, "", "no")), \
+                mock.patch.object(download, "_tcp_ok", return_value=True), \
+                mock.patch.object(shutil, "which", return_value="/bin/true"), \
+                mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": "/agent", "WGETRC": "/rc"}):
+            download.list_remote(only(text)[0], guarded=True)
+        self.assertEqual([c[0][0] for c in calls], ["lftp", "sshpass"])
+        self.assertIn("set sftp:connect-program", calls[0][1]["stdin"])
+        self.assertEqual([o for o in calls[1][0] if o in download.GUARD_SSH_OPTS], download.GUARD_SSH_OPTS)
+        for _cmd, kw in calls:
+            self.assertEqual(kw["env"]["HOME"], "/nonexistent")
+            self.assertFalse({"SSH_AUTH_SOCK", "WGETRC"} & set(kw["env"]))
+        if shutil.which("ssh"):
+            proc = subprocess.run(["ssh", "-G"] + download.GUARD_SSH_OPTS + ["me@delivery.example.org"], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            got = dict(line.split(" ", 1) for line in proc.stdout.splitlines() if " " in line)
+            for key, value in {"pubkeyauthentication": "false", "hostbasedauthentication": "no", "gssapiauthentication": "no",
+                               "identityagent": "none", "identityfile": "none", "controlmaster": "false",
+                               "preferredauthentications": "password,keyboard-interactive"}.items():
+                self.assertEqual(got.get(key), value, key)
+            self.assertNotIn("proxycommand", got)
+            self.assertNotIn("controlpath", got)
+
+    def test_http_script_only_reaches_public_addresses(self):
+        """With the check passed over (as after a changed DNS answer), nothing reaches this machine's own services."""
+        hits = []
+
+        class Inside(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+            do_HEAD = do_GET
+
+            def log_message(self, *args):
+                pass
+        inside = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Inside)
+        threading.Thread(target=inside.serve_forever, daemon=True).start()
+        self.addCleanup(inside.server_close)
+        self.addCleanup(inside.shutdown)
+        port = inside.server_address[1]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(download, "guard", return_value={}):
+            src, _ = only("http://127.0.0.1:%d/f.gz" % port)
+            listing = download.list_remote(src, guarded=True)
+            self.assertIsNone(listing["transport_used"])
+            self.assertIn("this server itself", " ".join(listing["errors"]))
+            p = download.plan(src, None, None, tmp, {"guarded": True})
+            script = p["script"].replace("wb_retry 4", "wb_retry 1").replace("wb_retry 3", "wb_retry 1")
+            proc = subprocess.run(["bash", "-Eeuo", "pipefail", "-c", script], capture_output=True, text=True, timeout=120,
+                                  env=dict(os.environ, WB_JOB_DIR=tmp, NO_PROXY="*", no_proxy="*"))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("this server itself", proc.stdout)
+        self.assertEqual(hits, [])
+
+    def test_proxy_passes_public_and_stops_redirects_inside(self):
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                there = {"/in": "http://lab.example.org/x", "/file": "file:///etc/passwd", "/ftp": "ftp://lab.example.org/x",
+                         "/moved": "http://delivery.example.org:%d/data?a=1" % self.server.server_address[1]}.get(self.path)
+                self.send_response(302 if there else 200)
+                body = b"" if there else ("%s %s" % (self.path, self.headers.get("Host"))).encode()
+                if there:
+                    self.send_header("Location", there)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        base = "http://delivery.example.org:%d" % site.server_address[1]
+        real = download._vetted_addresses
+
+        def vetted(host, port, lab=False):  # the "public" site of this test is here
+            return [("127.0.0.1", port)] if host == "delivery.example.org" else real(host, port, lab)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(download, "_vetted_addresses", vetted):
+            self.assertEqual(download._open_url(base + "/moved", 10, guarded=True)[0], b"/data?a=1 " + base[7:].encode())
+            for path in ("/in", "/file", "/ftp"):
+                with self.assertRaises(OSError):
+                    download._open_url(base + path, 10, guarded=True)
+            port_file = os.path.join(tmp, "port")
+            threading.Thread(target=download._guard_proxy, args=(port_file,), daemon=True).start()
+            while not (os.path.exists(port_file) and os.path.getsize(port_file)):
+                time.sleep(0.05)
+            proxy = "http://127.0.0.1:" + open(port_file).read().strip()
+            env = dict(os.environ, http_proxy=proxy, https_proxy=proxy, ftp_proxy=proxy, no_proxy="", NO_PROXY="")
+            for tool in (["wget", "-q", "--tries=1", "-O", "-"], ["curl", "-fsSL"]):
+                if not shutil.which(tool[0]):
+                    continue
+                run = [subprocess.run(tool + [base + path], env=env, capture_output=True, text=True, timeout=30)
+                       for path in ("/moved", "/in", "/file", "/ftp")]
+                self.assertEqual(run[0].stdout, "/data?a=1 " + base[7:], (tool, run[0].stderr))
+                for r in run[1:]:
+                    self.assertNotEqual(r.returncode, 0, r.args)
+
+    def test_what_the_tools_would_take_for_commands(self):
+        """For every request, guarded or not: a line break in a path or password, a leading '-'."""
+        for text in ("sftp://u:pw@delivery.example.org/%0A!id%0A", "sftp://u%0A:pw@delivery.example.org/x",
+                     "https://u:pw%0Aurl=x@delivery.example.org/f.gz", "sftp://-oProxyCommand=x:pw@delivery.example.org/x",
+                     "sshpass -p pw scp u@delivery.example.org:--on-change=!id x"):
+            for guarded in (True, False):
+                with self.subTest(text), mock.patch.object(download, "_run", side_effect=AssertionError("ran")):
+                    with self.assertRaises(ValueError):
+                        self.plan(text, guarded=guarded)
+                    with self.assertRaises(ValueError):
+                        download.list_remote(only(text)[0], guarded=guarded)
+        src, _ = only("sftp://u:pw@delivery.example.org")  # the home folder: names have nothing before them
+        script = download.plan(src, None, ["--on-change=!id"], "/d", {})["script"]
+        self.assertIn('"./--on-change=!id"', script)
+
+    def test_links_of_a_delivery_arrive_as_files(self):
+        self.assertIn("--verbose -L ", self.plan("sftp://u:pw@delivery.example.org/d/")["script"])
+        self.assertNotIn(" -L ", self.plan("sftp://u:pw@delivery.example.org/d/", guarded=False)["script"])
 
 
 class _Handler(http.server.SimpleHTTPRequestHandler):

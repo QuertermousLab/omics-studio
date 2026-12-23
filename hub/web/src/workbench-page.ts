@@ -1,6 +1,7 @@
 // Omics Workbench (/workbench/…): one page, the view chosen by the address. Served by workbench/server.py.
 
 import { initChrome, postToDesktop } from './common';
+import { bclPage } from './workbench/bcl';
 import { bulkPage } from './workbench/bulk';
 import { downloadPage } from './workbench/download';
 import { bindFigureZoom, jobPage, jobsPage, overviewPage } from './workbench/jobs';
@@ -9,6 +10,7 @@ import { singleCellPage } from './workbench/singlecell';
 const VIEWS: [string, string, string][] = [
   ['overview', 'Overview', '/workbench/'],
   ['download', 'Download data', '/workbench/download/'],
+  ['bcl', 'BCL to FASTQ', '/workbench/bcl/'],
   ['bulk', 'Bulk sequencing', '/workbench/bulk/'],
   ['single-cell', 'Single cell', '/workbench/single-cell/'],
   ['jobs', 'Jobs', '/workbench/jobs/'],
@@ -31,6 +33,7 @@ const title = VIEWS.find((v) => v[0] === view)![1];
 document.title = view === 'overview' ? 'Omics Workbench' : `${title} · Omics Workbench`;
 if (jobId) jobPage(root, jobId);
 else if (view === 'download') downloadPage(root);
+else if (view === 'bcl') bclPage(root);
 else if (view === 'bulk') bulkPage(root);
 else if (view === 'single-cell') singleCellPage(root);
 else if (view === 'jobs') jobsPage(root);

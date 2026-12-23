@@ -1,6 +1,7 @@
 // Single cell: Cell Ranger (GEX, ATAC, multiome) with cellranger.sh, then the Seurat / Signac analysis.
 
 import { $, $$, RunPanel, bindBrowse, esc, fmtBytes, pathField, showScript, store, toast, wb } from './common';
+import { fromLink } from './links';
 
 interface Lib {
   id: string; key: string; prefix: string; name: string; dirs: string[]; parts: { dir: string; prefix: string }[]; reads: string[]; size: number;
@@ -61,8 +62,8 @@ export function singleCellPage(root: HTMLElement) {
     <section class="card wb-card" data-run></section>
     <div class="wb-actions"><button type="button" class="btn btn--light" data-check>Check paths on the server</button>
       <button type="button" class="btn btn--light" data-preview>Show script</button><span class="spacer"></span><button type="button" class="btn btn--primary" data-start>Start</button></div>`;
-  bindBrowse(root, { ref: /\.rds$/i });  // the analysis reads the reference with readRDS
   const run = new RunPanel($('[data-run]', root), 'analysis');
+  bindBrowse(root, { ref: /\.rds$/i }, run);  // the analysis reads the reference with readRDS
   const val = (n: string) => root.querySelector<HTMLInputElement>(`[name="${n}"]`)?.value.trim() ?? '';
   const on = (n: string) => !!root.querySelector<HTMLInputElement>(`[name="${n}"]`)?.checked;
 
@@ -148,17 +149,21 @@ export function singleCellPage(root: HTMLElement) {
       `<option value="${esc(c.name)}" ${c.name === suggested ? 'selected' : ''}>${esc(c.name)} — ${c.levels} labels (${esc(c.examples.slice(0, 3).join(', '))})</option>`).join('')}`;
   }
   let inspecting = 0;
+  const REF_NOTE = 'Press “read columns” to list the reference’s label columns, read on the chosen server in your account (or keep “detect”).';
   async function inspectReference(start: boolean) {
     const path = val('ref');
     if (!path) { if (start) toast('Choose the reference file first'); return; }
     const note = $('[data-ref-note]', root);
     const ticket = ++inspecting;
     try {
-      let r = await wb<any>('reference', { path, start });
+      // read on the chosen server, in the account the analysis will run in
+      await run.ready;
+      const where = await run.choice();
+      let r = await wb<any>('reference', { ...where, path, start });
       while (r.state === 'running' && ticket === inspecting) {
         note.textContent = `Reading the reference's columns… (large objects take a few minutes)`;
         await new Promise((res) => setTimeout(res, 4000));
-        r = await wb<any>('reference', { path });
+        r = await wb<any>('reference', { ...where, path });
       }
       if (ticket !== inspecting) return;
       if (r.state === 'done') {
@@ -166,8 +171,10 @@ export function singleCellPage(root: HTMLElement) {
         renderRefColumns(r.result.suggested);
         note.textContent = `${(r.result.cells ?? 0).toLocaleString()} cells; ${refColumns.length} label columns. Cells below the score are labelled Unassigned.`;
       } else if (r.state === 'failed') note.innerHTML = `<span class="err">${esc(r.error)}</span>`;
-      else note.textContent = 'Press “read columns” to list the reference’s label columns (or keep “detect”).';
-    } catch (err) { note.innerHTML = `<span class="err">${esc((err as Error).message)}</span>`; }
+      else note.textContent = REF_NOTE;
+    } catch (err) {
+      if (ticket === inspecting) note.innerHTML = start ? `<span class="err">${esc((err as Error).message)}</span>` : REF_NOTE;
+    }
   }
 
   $('[data-scan]', root).onclick = async () => {
@@ -246,5 +253,9 @@ export function singleCellPage(root: HTMLElement) {
     } catch (err) { toast(esc((err as Error).message)); }
     finally { b.disabled = false; }
   };
+  if (fromLink(root, 'fastq', run)) {  // from a finished conversion
+    if (mode === 'seurat') mode = 'gex';
+    $<HTMLInputElement>('[name=output]', root).value = '';
+  }
   renderMode();
 }

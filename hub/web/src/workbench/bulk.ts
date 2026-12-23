@@ -1,6 +1,7 @@
 // Bulk sequencing: RNA-seq, ChIP-seq, CUT&RUN, CUT&Tag, ATAC-seq with the lab's Pipelines-Wrappers.
 
 import { $, $$, RunPanel, bindBrowse, esc, fmtBytes, pathField, showScript, store, toast, wb } from './common';
+import { fromLink } from './links';
 
 interface Sample {
   id: string; prefix: string; name: string; dir: string; r1: string[]; r2: string[]; paired: boolean; size: number; lanes: number;
@@ -38,8 +39,8 @@ export function bulkPage(root: HTMLElement) {
     <div class="wb-actions"><button type="button" class="btn btn--light" data-check>Check paths on the server</button>
       <button type="button" class="btn btn--light" data-preview>Show script</button><span class="spacer"></span>
       <button type="button" class="btn btn--primary" data-start>Start</button></div>`;
-  bindBrowse(root);
   const run = new RunPanel($('[data-run]', root), 'pipeline');
+  bindBrowse(root, {}, run);
   const val = (n: string) => $<HTMLInputElement>(`[name="${n}"]`, root).value.trim();
   const checked = (n: string) => !!root.querySelector<HTMLInputElement>(`[name="${n}"]`)?.checked;
 
@@ -212,5 +213,6 @@ export function bulkPage(root: HTMLElement) {
     } catch (err) { toast(esc((err as Error).message)); }
     finally { b.disabled = false; }
   };
+  if (fromLink(root, 'fastq', run)) $<HTMLInputElement>('[name=output]', root).value = '';  // from a finished conversion
   renderAssay();
 }

@@ -6,6 +6,7 @@
 The gateway routes /workbench/ here. Pages (one page, hub/static/workbench.html, built with the hub's pages):
   /workbench/                 overview: your jobs and the servers' load
   /workbench/download/        FASTQ / processed data download (links, delivery e-mails, s3://, GEO / SRA)
+  /workbench/bcl/             BCL to FASTQ (Illumina bcl-convert)
   /workbench/bulk/            RNA-seq, ChIP-seq, CUT&RUN, CUT&Tag, ATAC-seq (Pipelines-Wrappers)
   /workbench/single-cell/     Cell Ranger (GEX, ATAC, multiome) and the Seurat analysis
   /workbench/jobs/<id>/       a job: state, live log, files
@@ -14,7 +15,8 @@ e-mail settings (the admin page's Servers section calls this API).
 
 Who runs what: a job runs in the account the person names on the chosen server, with that account's password (kept in
 memory only, never written); administrators may leave the password out, and the job then runs with this service's
-SSH key in the account set for the server (Admin → Servers). Sign-in as everywhere: ../auth/sessions.py.
+SSH key in the account set for the server (Admin → Servers). Reading folders and checking paths on a server follow the
+same rule. The one exception: downloads into folders that everyone can write to (App.shared_download). Sign-in as everywhere: ../auth/sessions.py.
 Standard library only (Python 3.8+); the scripts it starts need the lab's tools on the chosen server.
 """
 
@@ -35,7 +37,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
 
+import bcl  # noqa: E402
 import fastq  # noqa: E402
+import folders  # noqa: E402
 import jobs as jobs_module  # noqa: E402
 import pipelines  # noqa: E402
 import remote  # noqa: E402
@@ -50,13 +54,14 @@ BUILTIN_BUCKETS = {k: dict(v) for k, v in (getattr(download, "DEFAULT_BUCKETS", 
 
 REPO = APP_DIR.parent
 PAGE = REPO / "hub" / "static" / "workbench.html"
-PAGES = re.compile(r"/workbench/(?:(?:download|bulk|single-cell|jobs|servers)/(?:[a-z0-9]{12}/)?)?")
+PAGES = re.compile(r"/workbench/(?:(?:download|bcl|bulk|single-cell|jobs|servers)/(?:[a-z0-9]{12}/)?)?")
 DEFAULT_SETTINGS = {
     "wrappers": "/nfs/baldar/quanyiz/app/Pipelines-Wrappers",
     "setup": "",                    # environment lines run before every job (e.g. conda activate ...)
     "mail": {"method": "sendmail", "from": "", "host": "", "port": 25, "starttls": False, "user": "", "password": "", "server": ""},
     "buckets": {},                  # extra s3 bucket -> {profile, region}
     "defaultServer": "",
+    "cellranger": "",               # Cell Ranger folder whose 10x index names (SI-...) are used; empty: `cellranger` on PATH
 }
 
 
@@ -118,16 +123,35 @@ def inside_destination(dest, plan):
             raise PermissionError("The download would write outside {}: {}".format(base, path))
 
 
-def no_link_on_the_way(path):
-    """For a download into a shared folder: refuse when the folder it writes to, or one above it, is a symbolic link
-    (anyone can make links in a shared folder). The job's script checks again, and below the folder, as it starts."""
-    p = "/"
-    for part in os.path.normpath(path).strip("/").split("/"):
-        p = os.path.join(p, part)
-        if os.path.islink(p):
-            raise PermissionError("{} is a symbolic link: downloads into shared folders never write through links".format(p))
-        if not os.path.lexists(p):
-            break
+LISTED_MAX = 600000  # entries of the sources' listings kept in memory, all together
+
+
+def plan_size(plan):
+    """Bytes a download plan will write; 0 when not known (not listed, or the list was cut: the space is then only
+    watched while the job runs)."""
+    if plan.get("sized") is False:
+        return 0
+    return sum(int(f.get("bytes") or 0) for f in plan.get("files") or [])
+
+
+# a download without an account stops when its volume has less than KEEP_FREE left (its size may not be known, and others
+# write there too). The watcher is no job of the script's shell (whose "wait" would wait for it); it ends the programs
+# the script runs, and the shell then removes what had arrived: only in the folder it works in, by its current path.
+SPACE_WATCH = r"""
+wb_full() {
+  echo "##WB step Stopped: less than 5 % of the volume is free"
+  echo "FAILED: less than 5 % of the volume is free: downloads without an account stop there. What had arrived was removed" >&2
+  if [ "$(pwd -P)" = @INCOMING@ ]; then find . -mindepth 1 -delete; rmdir ../.wb-incoming; fi
+  exit 75
+}
+trap wb_full USR1
+wb_tree() { local c; for c in $(pgrep -P "$1"); do echo "$c"; wb_tree "$c"; done; }
+wb_low() { df -Pk . 2>/dev/null | awk 'NR == 2 && $2 > 0 {low = $4 < $2 * @SHARE@} END {exit !low}'; }
+( { set +e; trap - USR1
+    while sleep "${WB_SPACE_EVERY:-15}" && kill -0 $$ 2>/dev/null && [ ! -e "$WB_JOB_DIR/moving" ]; do
+      if wb_low; then all=$(wb_tree $$); kill -USR1 $$; kill -TERM $all; sleep 3; kill -KILL $all; exit; fi
+    done; } >/dev/null 2>&1 </dev/null & )
+""".strip("\n")
 
 
 def load_gate():
@@ -219,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def send_json(self, payload, status=200):
-        self.send_body(json.dumps(payload, separators=(",", ":"), default=str), "application/json; charset=utf-8", status)
+        self.send_body(remote.hide_keys(json.dumps(payload, separators=(",", ":"), default=str)), "application/json; charset=utf-8", status)
 
     def read_json(self, maximum=4 * 2**20):
         length = int(self.headers.get("Content-Length") or 0)
@@ -337,6 +361,70 @@ class App:
             raise ValueError("Give the account name for the password")
         return remote.Target(server, account or None, password or None), account, password
 
+    def on_this_machine(self, payload):
+        """Whether a request names the default server (or none) and that is this machine (THOR)."""
+        default = self.servers.default()
+        return (payload.get("server") or default["id"]) == default["id"] and default["host"].lower() in remote.LOCAL
+
+    def shared_download(self, payload, who):
+        """Whether a download runs without an account, into a folder everyone can write to: someone signed in who is no
+        administrator and gave no password. Here in this service's account (shared_folder() decides where); on another
+        server only with the account empty too, in the account set for it in Admin → Servers (open_place() decides)."""
+        if payload.get("password") or who.get("admin"):
+            return False
+        return self.on_this_machine(payload) or not (payload.get("account") or "")
+
+    def open_place(self, payload, dest, root, size, source):
+        """A download without an account to `root` (in `dest`), tested on the server it names: a shared folder with enough
+        space, and `root` is new, or an earlier download of the same source made it (known from the job records only,
+        never from a file in a folder everyone can write to; source None, before one was read: not tested). Returns what jobs.create() needs to know: {home: the
+        account's home on another server or None here, base: the nearest existing folder, new: whether to make root}."""
+        server = self.servers.get(payload.get("server") or self.servers.default()["id"])
+        here = self.on_this_machine(payload)
+        if here and not shared_folder(dest):
+            raise PermissionError("{} is not a shared folder (one under /nfs that everyone can write to, reached "
+                                  "through no link): give your {} account and password to download there".format(dest or "The folder", server["name"]))
+        if not here and not server.get("enabled", True):
+            raise PermissionError("{} is switched off in Admin → Servers".format(server["name"]))
+        place = folders.try_folder(root, size) if here else folders.open_folder_on(remote.Target(server), root, size)
+        if not place["refused"] and not here and place["home_open"]:  # the job's own folder is kept there
+            place["refused"] = "the home folder of the account set for this server is writable by everyone"
+        if place["refused"]:
+            raise PermissionError("Without an account a download on {} goes into a shared folder of its network storage: {}. "
+                                  "Or give your {} account and password".format(server["name"], place["refused"], server["name"]))
+        if source is None:
+            return dict(place, new=not place["exists"], home=None)
+        made = [j for j in list(self.jobs.jobs.values()) if j["kind"] == "download" and j.get("shared") and j["server"] == server["id"]
+                and j["params"].get("root") == root and (j["params"].get("source") or {}).get("id") == source.get("id")
+                and (j.get("pid") or j["state"] in jobs_module.ACTIVE) and j.get("exit_code") != folders.REFUSED]
+        if any(j["state"] in jobs_module.ACTIVE | {"cancelling"} for j in made):
+            raise ValueError("The same download into {} is still running".format(root))
+        if place["exists"] and not made:
+            raise ValueError("{} exists already on {}: without an account a download never writes into an existing folder. Give a "
+                             "new name in the Subfolder field".format(root, server["name"]))
+        return dict(place, new=not place["exists"], home=None if here else place["home"])
+
+    def account_less_body(self, plan, new):
+        """The script of a download without an account: it makes its folder itself (mkdir fails when someone else made it
+        meanwhile), enters <root>/.wb-incoming and works there; see folders.py for how nothing is ever replaced. The
+        folder is tested again first (open_folder), and the space on its volume while the job runs."""
+        q, stop = pipelines.q, " || exit {}".format(folders.REFUSED)
+        root, incoming = plan["root"], plan["root"].rstrip("/") + "/" + folders.INCOMING
+        run = 'python3 -I "$WB_JOB_DIR/folders.py" '
+        lines = ["umask 0000  # the shared folders are writable by everyone: so are the files",
+                 run + q(json.dumps({"write": root, "need": plan_size(plan), "script": True})) + stop]
+        if new:
+            lines.append("mkdir -p -- {} && mkdir -- {}{}".format(q(os.path.dirname(root)), q(root), stop))
+        lines += ["cd -P -- {0} && [ \"$(pwd -P)\" = {0} ]{1}".format(q(root), stop),
+                  "mkdir -m 700 {0} 2>/dev/null || {1}{2}".format(
+                      folders.INCOMING, "false" if new else "{{ [ -d {0} ] && [ ! -L {0} ]; }}".format(folders.INCOMING), stop),
+                  "cd -P {} && [ \"$(pwd -P)\" = {} ]{}".format(folders.INCOMING, q(incoming), stop),
+                  "chmod 700 . 2>/dev/null || true",
+                  run + '"{\\"planned\\": \\"$WB_JOB_DIR/planned.json\\"}"' + stop,
+                  "WB_PUBLISH={}".format(q(json.dumps({"publish": root, "tag": "wb-" + secrets.token_hex(4)}))),
+                  SPACE_WATCH.replace("@INCOMING@", q(incoming)).replace("@SHARE@", str(folders.KEEP_FREE))]
+        return "\n".join(lines) + "\n" + plan["script"]
+
     def wrappers(self):
         return self.settings.get("wrappers") or DEFAULT_SETTINGS["wrappers"]
 
@@ -363,11 +451,13 @@ class App:
                                   "This is a test message from Omics Workbench ({}).".format(self.jobs.public_url or "THOR"))
             return {"ok": True}
         if route == "browse":
-            return self.browse(query.get("path") or "/nfs", query.get("files") == "1")
+            return self.browse(b if method == "POST" else {"path": query.get("path"), "files": query.get("files") == "1"}, who)
         if route == "scan" and method == "POST":
             return self.scan(b, who)
         if route == "check" and method == "POST":
             return self.check(b, who)
+        if head == "bcl" and method == "POST":
+            return self.bcl(parts[1] if len(parts) > 1 else "", b, who)
         if head == "bulk" and method == "POST":
             return self.bulk(parts[1] if len(parts) > 1 else "", b, who)
         if head == "singlecell" and method == "POST":
@@ -418,33 +508,41 @@ class App:
             return self.servers.collect(server)
         raise KeyError("Not found")
 
-    def browse(self, path, files):
-        """Folders (and files) under path, as this server sees them (the /nfs paths are the same on every server)."""
-        p = Path(path if path.startswith("/") else "/" + path)
-        try:
-            p = p.resolve()
-            entries = []
-            with os.scandir(p) as it:
-                for e in it:
-                    if e.name.startswith("."):
-                        continue
-                    try:
-                        is_dir = e.is_dir()
-                        if not is_dir and not files:
-                            continue
-                        size = None if is_dir else e.stat().st_size
-                    except OSError:
-                        continue
-                    entries.append({"name": e.name, "dir": is_dir, "size": size})
-        except PermissionError:
-            raise PermissionError("Cannot read {}".format(p))
-        except FileNotFoundError:
-            raise FileNotFoundError("No folder {}".format(p))
-        except NotADirectoryError:
-            raise ValueError("{} is a file".format(p))
-        entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
-        return {"path": str(p), "parent": str(p.parent) if p != p.parent else None, "entries": entries[:3000],
-                "writable": os.access(p, os.W_OK)}
+    def browse(self, b, who):
+        """The folder picker: {server, path ("" for the account's home), files, places, account, password} -> the
+        folder's listing, or "error" in the answer when it cannot be read (with places, the server's storage, the page
+        still offers a way on). As the account a job would run in (target()'s rule); without one, only folders that are
+        open to everyone on that server's network mounts (folders.list_open; here below /nfs), and no file names."""
+        path, files, places = b.get("path") or "", bool(b.get("files")), bool(b.get("places"))
+        if not isinstance(path, str) or "\0" in path:
+            raise ValueError("Not a folder: {}".format(path))
+        if path and not path.startswith("/"):
+            path = "/" + path
+        here, open_only = self.on_this_machine(b), self.shared_download(b, who)
+        if open_only:
+            target = remote.Target(self.servers.get(b.get("server") or self.servers.default()["id"]))
+        else:
+            target = self.target(b, who)[0]
+        name, user = target.server["name"], target.user
+        if open_only and here:
+            r = folders.answer(path, False, places, open_only=True, roots=SHARED_ROOTS)
+        elif open_only:
+            r = folders.run_on(target, path, False, places, open_only=True)
+        elif target.local:
+            r = folders.answer(path or "/nfs", files, places)
+        else:
+            r = folders.run_on(target, path, files, places)
+        problem = r.pop("problem", None)
+        if problem:
+            where = r.get("path") or "the home folder"
+            r["error"] = {"denied": "{} cannot read {} on {}".format(user, where, name),
+                          "missing": "There is no folder {} on {}".format(where, name),
+                          "file": "{} is a file".format(where),
+                          "closed": "{} is not open to everyone on {}: give your account and password to see it".format(where, name),
+                          "timeout": "{} did not answer in time on {}: its storage may be down".format(where, name),
+                          }.get(problem, "{}: {}".format(where, problem))
+        r.update(server=target.server["id"], serverName=name, account="" if open_only else user, open=open_only)
+        return r
 
     def scan(self, b, who):
         target, _, _ = self.target(b, who)
@@ -462,6 +560,7 @@ class App:
                 files += [f for f in fastq.scan(target, extra) if f["path"] not in seen]
         if kind == "10x":
             samples = fastq.group_10x(files)
+            fastq.check_index2(target, samples)
             return {"files": len(files), "samples": samples, "pairs": fastq.pair_multiome(samples)}
         samples = fastq.group_bulk(files)
         for s in samples:
@@ -493,43 +592,78 @@ class App:
 
     def check(self, b, who):
         p = b.get("params") or {}
-        if b.get("kind") == "download" and not b.get("password") and not who.get("admin"):
-            # as the download itself will run: this service's account, into a shared folder only
-            output = (p.get("output") or "").rstrip("/")
-            if not shared_folder(output):
-                raise PermissionError("{} is not a shared folder (one under /nfs that everyone can write to, reached "
-                                      "through no link): give your THOR account and password to download there".format(output or "The folder"))
-            target, shared = remote.Target(self.servers.default()), True
-        else:
-            (target, _, _), shared = self.target(b, who), False
+        if b.get("kind") == "download" and not (p.get("output") or "").startswith("/"):
+            raise ValueError("Give the destination folder's full path")
+        if b.get("kind") == "download" and self.shared_download(b, who):
+            return self.check_open_place(b, p, who)
+        target, _, _ = self.target(b, who)
         if b.get("kind") == "singlecell":
             need, tools = pipelines.singlecell_requirements(p, self.wrappers())
             inputs = sorted({d for s in p.get("samples") or [] if s.get("include", True) for d in s.get("dirs", [])} |
                             {d for pr in p.get("pairs") or [] if pr.get("include", True) for lib in (pr.get("gex"), pr.get("atac")) if lib for d in lib.get("dirs", [])} |
                             {r["outs"] for r in p.get("existing") or []})
+        elif b.get("kind") == "bcl":
+            (need, tools), inputs = bcl.requirements(p), []
         elif b.get("kind") == "download":
-            need, tools, inputs = [], ["wget", "curl", "lftp", "rclone", "sshpass", "aws"], []
+            need, tools, inputs = [], [], []
         else:
             need, tools = pipelines.bulk_requirements(p, self.wrappers())
             inputs = sorted({f for s in p.get("samples") or [] if s.get("include", True) for f in (s.get("r1") or []) + (s.get("r2") or [])})
         output = (p.get("output") or "").strip() or None
-        results = pipelines.check_paths(target, need, tools, inputs[:400], output, shared=shared)
+        needs = self.download_needs(b, p, who) if b.get("kind") == "download" else []
+        results = pipelines.check_paths(target, need, tools, inputs[:400], output)
+        if b.get("kind") == "download":
+            for r in results:
+                if r.get("mount") == "/":  # e.g. a folder below /nfs/... of a storage this server does not mount
+                    r["detail"] += ": on the system disk of {}, not on a storage".format(target.server["name"])
+        if needs:
+            results += download.check_needs(target, needs)
+        if b.get("kind") == "bcl":
+            results += bcl.check(target, p, *self.index_tables())
         return {"server": target.server["name"], "as": target.describe(), "results": results,
                 "ok": all(r["ok"] for r in results if r["what"] != "program" or r["path"] not in ("fastqc",))}
+
+    def check_open_place(self, b, p, who):
+        """check() of a download without an account: nothing is made (the download makes its folder itself)."""
+        server = self.servers.get(b.get("server") or self.servers.default()["id"])
+        target = remote.Target(server)
+        dest = p["output"].rstrip("/")
+        root, size, source, needs = os.path.normpath(p["output"]), 0, None, []
+        if p.get("source"):
+            source = self.source(who, p["source"])
+            needs = self.download_needs(b, p, who)
+            if p.get("selection") or source.get("kind") not in ("geo", "sra"):
+                plan = download.plan(source, source.get("secrets") or {}, p.get("selection") or None, dest,
+                                     self.download_options(dict(b, options=p.get("options")), source, True))
+                inside_destination(dest, plan)
+                root, size = plan["root"], plan_size(plan)
+        row = {"what": "output folder", "path": root, "ok": False}
+        try:
+            place = self.open_place(b, dest, root, size, source)
+            row = dict(pipelines.check_paths(target, [], [], [], place["base"], shared=True)[0], path=root)
+            row["detail"] += " in a shared folder" + ("; this folder is new" if place["new"] else "; made by an earlier download of this source" if source else "")
+        except (PermissionError, ValueError) as error:
+            row["detail"] = str(error)
+        results = [row] + (download.check_needs(target, needs) if needs else [])
+        return {"server": server["name"], "as": target.describe(), "results": results, "ok": all(r["ok"] for r in results)}
 
     def start_job(self, b, who, kind, title, folder, body, shared=False, **extra):
         if not folder or not folder.startswith("/"):
             raise ValueError("Give the output folder's full path")
+        own_setup = b.get("setup") or ""
         if shared:
-            # a download into a shared folder: this service's account on this machine (see download())
-            server, account, password = self.servers.default(), "", ""
+            # a download without an account: this service's account here, the account set for another server there (see
+            # download()). The person's environment lines are commands, which they may run in their own account only
+            here = self.on_this_machine(b)
+            server = self.servers.default() if here else self.servers.get(b["server"])
+            account, password, own_setup = "" if here else remote.Target(server).user, "", ""
         else:
             target, account, password = self.target(b, who)
             server = target.server
         return self.jobs.public(self.jobs.create(
             who, kind, title, server["id"], account, password, folder, body,
-            setup=(self.settings.get("setup") or "") + "\n" + (b.get("setup") or ""), email=b.get("email") or "",
-            shared=shared, job_setup=b.get("setup") or "", **extra))
+            setup=(self.settings.get("setup") or "") + "\n" + own_setup, email=b.get("email") or "",
+            shared=shared, job_setup=own_setup, **extra))
 
     def bulk(self, action, b, who):
         p = b.get("params") or {}
@@ -542,6 +676,42 @@ class App:
             n = len([s for s in p["samples"] if s.get("include", True)])
             title = b.get("title") or "{}: {} samples → {}".format(names.get(p["assay"], p["assay"]), n, Path(p["output"]).name)
             return self.start_job(b, who, "bulk", title, p["output"], body, params=p)
+        raise KeyError("Not found")
+
+    # ---------------------------------------------------------------- BCL to FASTQ
+
+    def index_tables(self):
+        """(10x index names, "") or (None, why they are not available): sequences can always be given instead."""
+        try:
+            return bcl.index_tables(self.settings.get("cellranger") or ""), ""
+        except (OSError, ValueError, SyntaxError) as error:
+            return None, str(error)
+
+    def bcl(self, action, b, who):
+        if action == "inspect":
+            # read on the chosen server in the person's account, as scan(): never as this service for someone else
+            target, _, _ = self.target(b, who)
+            found = bcl.inspect(target, b.get("folder"))
+            return dict(found, tables=self.index_tables()[1])
+        if action == "sheet":
+            return bcl.parse_sheet(b.get("text") or "")
+        p = b.get("params") or {}
+        tables, why = self.index_tables()
+        if action == "table":
+            return bcl.build(p, tables, why)
+        body = bcl.script(p, tables, why)
+        if action == "preview":
+            return {"script": body}
+        if action == "run":
+            run, output, test, as_is = bcl.job_params(p)
+            target, _, _ = self.target(b, who)
+            problem = bcl.guard(target, run, output, test)  # before the job folder is made in the output folder
+            if problem:
+                raise ValueError(problem)
+            name = Path(run).name if Path(run).name.lower() not in ("bcl", "bcls", "raw", "data") else Path(run).parent.name
+            title = b.get("title") or "BCL to FASTQ{}: {} → {}".format(" (one tile test)" if test else "", name, Path(output).name)
+            return self.start_job(b, who, "bcl", title, output, body, params=dict(p, output=output),
+                                  outputs=[] if test else [output], extra_files={"bcl_summary.py": bcl.SUMMARY.read_text(encoding="utf-8")})
         raise KeyError("Not found")
 
     def singlecell(self, action, b, who):
@@ -572,14 +742,15 @@ class App:
             setup = b.get("setup") or parent.get("setup") or ""
             return self.start_job(dict(b, server=parent["server"], account=parent["account"], setup=setup), who, "singlecell",
                                   "Seurat analysis (reviewed QC): {}".format(Path(p["output"]).name), p["output"], body,
-                                  params=p, parent=parent["id"])
+                                  params=p, parent=parent["id"], extra_files=pipelines.singlecell_files(p))
         body = pipelines.singlecell_script(p, self.wrappers())
         if action == "preview":
             return {"script": body}
         if action == "run":
             labels = {"gex": "Cell Ranger GEX", "atac": "Cell Ranger ATAC", "multiome": "Cell Ranger ARC"}
             title = b.get("title") or ("Seurat analysis" if p.get("skip_count") else labels[p["mode"]]) + " → " + Path(p["output"]).name
-            return self.start_job(b, who, "singlecell", title, p["output"], body, params=p)
+            return self.start_job(b, who, "singlecell", title, p["output"], body, params=p,
+                                  extra_files=pipelines.singlecell_files(p))
         raise KeyError("Not found")
 
     # ---------------------------------------------------------------- downloads
@@ -590,11 +761,54 @@ class App:
             self.sources = {k: v for k, v in self.sources.items() if v[0] > cutoff}
             self.sources[(who["user"], source["id"])] = (time.time(), source)
 
+    def keep_listing(self, source, listing):
+        """Remember what a source holds, for the page's folders and the plan. A long list takes memory (200,000 files:
+        some 60 MB): of all sources together LISTED_MAX entries are kept, the oldest listings go first."""
+        with self.lock:
+            source["listing"] = dict(listing, time=time.time())
+            held = sorted((s for _t, s in self.sources.values() if s.get("listing") and s is not source), key=lambda s: -s["listing"]["time"])
+            room = LISTED_MAX - len(listing.get("entries") or [])
+            for s in held:
+                room -= len(s["listing"].get("entries") or [])
+                if room < 0:
+                    s.pop("listing", None)
+
     def source(self, who, sid):
         hit = self.sources.get((who["user"], sid))
         if not hit:
             raise KeyError("Paste the source again (it was not found or has expired)")
         return hit[1]
+
+    def download_options(self, b, source, shared):
+        """The options of download.plan(): the page's, and what this server knows (never the page's to say)."""
+        options = dict(b.get("options") or {})
+        # what the listing and the GEO lookup found is this server's to give, never the page's: a listing or lookup
+        # sent with the request could name files anywhere
+        for key in [k for k in options if k.startswith("_") or k in (
+                "entries", "truncated", "lookup", "no_links", "guarded", "elsewhere", "other_account", "incoming", "final_root")]:
+            del options[key]
+        if source.get("listing"):
+            options["entries"] = source["listing"].get("entries")
+            options["transport"] = source["listing"].get("transport_index")
+            options["truncated"] = source["listing"].get("truncated")
+        # shared: a download without an account, on any server. Anyone can make links in a shared folder: the script never writes through one
+        options["no_links"] = shared
+        options["guarded"] = shared  # nor uses this account's keys and settings, or reaches the inside network
+        options["incoming"] = shared  # and it replaces no file: see account_less_body()
+        # the listing was made here, in this service's account: another server may reach other addresses, and another
+        # account has its own AWS profiles
+        options["elsewhere"] = not self.on_this_machine(b)
+        options["other_account"] = options["elsewhere"] or bool(b.get("password")) or (
+            not shared and (b.get("account") or "").strip() not in ("", remote.SERVICE_USER))
+        return options
+
+    def download_needs(self, b, p, who):
+        """What a download needs on its server besides the folder; nothing before a source has been read."""
+        if not p.get("source") or not hasattr(download, "plan"):
+            return []
+        source = self.source(who, p["source"])
+        options = self.download_options(dict(b, options=p.get("options")), source, self.shared_download(b, who))
+        return download.needs(source, p.get("selection") or None, options)
 
     def download(self, action, b, who):
         if download is None:
@@ -623,71 +837,93 @@ class App:
         source = self.source(who, b.get("source") or "")
         secrets_ = source.get("secrets") or {}
         if action == "list":
-            listing = download.list_remote(source, secrets_)
-            source["listing"] = listing  # the exact preview, and which transport worked
-            return listing
-        options = dict(b.get("options") or {})
-        # what the listing and the GEO lookup found is this server's to give, never the page's: a listing or lookup
-        # sent with the request could name files anywhere
-        for key in ("entries", "lookup", "no_links", "_selection"):
-            options.pop(key, None)
-        if source.get("listing"):
-            options["entries"] = source["listing"].get("entries")
-            options["transport"] = source["listing"].get("transport_index")
+            # in this service's account, for everybody: guarded unless an administrator asks
+            listing = download.list_remote(source, secrets_, guarded=not who.get("admin"))
+            self.keep_listing(source, listing)  # the exact preview, and which transport worked
+            # the page gets the totals and the top folder, the other folders when they are opened
+            return dict({k: v for k, v in listing.items() if k != "entries"}, totals=download.listing_totals(listing),
+                        contents=bcl.contents(listing.get("entries"), listing.get("truncated")),
+                        folder=download.listing_folder(listing, "", bcl.FASTQ.search))
+        if action == "folder":
+            if not source.get("listing"):
+                raise ValueError("List the files again (the list is no longer kept)")
+            return download.listing_folder(source["listing"], str(b.get("path") or ""), bcl.FASTQ.search, max(0, int(b.get("offset") or 0)))
         dest = (b.get("dest") or "").rstrip("/")
-        # no account given: the lab's shared folders under /nfs are writable by everyone, so the download runs in
-        # this service's account (files writable by everyone too, as the folders); a home folder needs your account
-        shared = not b.get("password") and not who.get("admin")
-        options["no_links"] = shared  # anyone can make links in a shared folder: the script never writes through one
+        # no account given: the lab's shared folders are writable by everyone, so the download runs in this service's
+        # account, or the one set for another server (files writable by everyone too, as the folders); a home folder
+        # needs your account
+        shared = self.shared_download(b, who)
+        options = self.download_options(b, source, shared)
         plan = download.plan(source, secrets_, b.get("selection"), dest, options)
         inside_destination(dest, plan)
         if action == "plan":
-            return {k: v for k, v in plan.items() if k != "secrets"}
-        if action == "run":
-            if shared and not shared_folder(dest):
-                raise PermissionError("{} is not a shared folder (one under /nfs that everyone can write to, reached "
-                                      "through no link): give your THOR account and password to download there".format(dest))
             if shared:
-                no_link_on_the_way(plan.get("root") or dest)
+                plan["script"] = self.account_less_body(plan, True)
+            files = plan.get("files") or []
+            return dict({k: v for k, v in plan.items() if k not in ("secrets", "planned")}, files=files[:200], count=len(files),
+                        bytes=plan_size(plan), bcl_runs=bcl.downloaded_runs(files))
+        if action == "run":
             env = {"WB_SECRET_" + k if not k.startswith("WB_SECRET_") else k: v for k, v in (plan.get("secrets") or {}).items()}
             title = b.get("title") or "Download {} → {}".format(source.get("label") or source.get("kind"), plan.get("root") or b.get("dest"))
             params = {"source": {k: v for k, v in source.items() if k not in ("secrets", "listing", "lookup")}, "dest": b.get("dest"),
-                      "options": b.get("options") or {}, "root": plan.get("root"), "files": len(plan.get("files") or [])}
-            body = "umask 0000  # the shared folders are writable by everyone: so are the files\n" + plan["script"] if shared else plan["script"]
+                      "options": b.get("options") or {}, "root": plan.get("root"), "files": len(plan.get("files") or []),
+                      "bcl_runs": bcl.downloaded_runs(plan.get("files"))}  # known when the files were listed first
+            body, extra = plan["script"], {}
+            if shared:
+                place = self.open_place(b, dest, plan["root"], plan_size(plan), source)
+                body = self.account_less_body(plan, place["new"])
+                extra = {"home": place["home"], "extra_files": {"folders.py": folders.source_text(), "planned.json": json.dumps(plan["planned"])}}
             return self.start_job(b, who, "download", title, dest, body, shared=shared,
-                                  secrets_env=env, params=params, outputs=[plan.get("root")] if plan.get("root") else [])
+                                  secrets_env=env, params=params, outputs=[plan.get("root")] if plan.get("root") else [], **extra)
         raise KeyError("Not found")
 
     # ---------------------------------------------------------------- label reference columns
 
     def reference(self, b, who):
+        """The label columns of a Seurat .rds, read on the chosen server in the person's account (target()'s rule): an
+        .rds can carry code that readRDS runs, so never in this service's account for someone else."""
         path = (b.get("path") or "").strip()
         if not path.startswith("/") or not path.lower().endswith(".rds"):
             # the analysis reads the reference with readRDS: .h5ad / .h5seurat files would fail there
             raise ValueError("Give the full path of a reference .rds (Seurat) file: .h5ad and .h5seurat cannot be read")
+        target, _, _ = self.target(b, who)
+        # per server, account and password (as the connections): a result is seen only by who could read the file
+        key = (target.server["id"], target.control_path(), path)
+        start = b.get("start") in (True, "1", 1)
+        entry = self.inspections.get(key)
+        if entry and entry["state"] == "done" and entry["mtime"] != reference_mtime(target, path):
+            entry = None
         with self.lock:
-            entry = self.inspections.get(path)
-            if entry and entry["state"] == "done" and entry.get("mtime") == _mtime(path):
-                return entry
-            if entry and entry["state"] == "running":
-                return entry
-            if b.get("start") in (True, "1", 1):
-                entry = self.inspections[path] = {"state": "running", "started": time.time()}
-                threading.Thread(target=self._inspect, args=(path,), daemon=True).start()
-                return entry
+            if start and not (entry and entry["state"] in ("done", "running")):
+                entry = self.inspections[key] = {"state": "running", "started": time.time()}
+                setup = (self.settings.get("setup") or "") + "\n" + (b.get("setup") or "")
+                threading.Thread(target=self._inspect, args=(key, target, path, setup), daemon=True).start()
         return entry or {"state": "none"}
 
-    def _inspect(self, path):
-        import subprocess
+    def _inspect(self, key, target, path, setup):
         try:
-            proc = subprocess.run(["Rscript", str(pipelines.SC_SCRIPT), "--inspect-reference", path],
-                                  capture_output=True, text=True, timeout=1800)
-            line = next((l for l in reversed(proc.stdout.splitlines()) if l.startswith("{")), None)
-            if proc.returncode != 0 or not line:
-                raise RuntimeError((proc.stderr or proc.stdout).strip()[-400:] or "Rscript failed")
-            self.inspections[path] = {"state": "done", "result": json.loads(line), "mtime": _mtime(path)}
+            mtime = reference_mtime(target, path)
+            if not mtime:
+                raise RuntimeError("{} cannot read {} on {}".format(target.user, path, target.server["name"]))
+            # the script goes with the command: not every server sees this checkout. Read in the environment a job has
+            inner = ("{}\ncommand -v Rscript >/dev/null 2>&1 || {{ echo WB-NO-R; exit 3; }}\n"
+                     "Rscript \"$WB_R\" --inspect-reference {}").format(setup.strip(), pipelines.q(path))
+            code, out, err = target.run("set -e; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; export WB_R=\"$d/sc_analysis.R\"; cat > \"$WB_R\"; "
+                                        "timeout 1800 bash -ic {} </dev/null".format(pipelines.q(inner)),
+                                        input=pipelines.SC_SCRIPT.read_bytes(), timeout=1830)
+            where = "{} for {}".format(target.server["name"], target.user)
+            lines = out.splitlines()
+            if "WB-NO-R" in lines:
+                raise RuntimeError("R (Rscript) is not installed on {}: add an environment line that brings it, e.g. conda activate …".format(where))
+            package = re.search(r"there is no package called .(\w[\w.]*)", out + err)
+            if package:
+                raise RuntimeError("The R package {} is not installed on {}: it is needed to read the reference".format(package.group(1), where))
+            line = next((l for l in reversed(lines) if l.startswith("{")), None)
+            if code != 0 or not line:
+                raise RuntimeError((err or out).strip()[-400:] or "Rscript failed")
+            self.inspections[key] = {"state": "done", "result": json.loads(line), "mtime": mtime}
         except Exception as error:  # noqa: BLE001 - shown on the page
-            self.inspections[path] = {"state": "failed", "error": str(error)}
+            self.inspections[key] = {"state": "failed", "error": str(error)}
 
     # ---------------------------------------------------------------- jobs
 
@@ -743,11 +979,9 @@ def parent_runs(job):
     return [{"name": s["name"], "outs": "{}/{}/outs".format(p["output"], s["name"])} for s in items or [] if s.get("include", True)]
 
 
-def _mtime(path):
-    try:
-        return os.stat(path).st_mtime
-    except OSError:
-        return None
+def reference_mtime(target, path):
+    """When the file was last changed, "" when the target's account cannot read it."""
+    return target.run("f={}; [ -r \"$f\" ] && stat -Lc %Y -- \"$f\"".format(pipelines.q(path)), timeout=40)[1].strip()
 
 
 class Server(ThreadingHTTPServer):
