@@ -45,9 +45,13 @@ how many the lab shares ([section 6](#6-shared-data)).
 
 - **Workspace** (top right): your personal space, the same in every module (Genome Canvas, GREAT and the viewers).
   The button opens one chooser everywhere: pick, find or *Create* a workspace. **Manage workspaces…** in it hides or
-  restores Home workspaces and deletes manual ones (files are never deleted). Choosing a workspace in one page switches
-  the other open pages too. Datasets you add belong to it: only you see, rename and remove them in your lists. A
-  dataset's **link opens for anyone** you send it to.
+  restores Home workspaces (your own) and deletes manual ones (those you created; administrators: any); files are
+  never deleted. Choosing a workspace in one page switches the other open pages too. Datasets you add belong to it and
+  show in its lists only. A dataset's **link opens for anyone** you send it to.
+- **What you may change**: signed in with your THOR account you rename, edit, replace and delete what is yours — what you
+  made in any workspace, and everything in your own ones (your Home, those you created). Other people's you can use, add
+  and copy; a name they took asks for another one. Signed in with an access password you add and use everything but
+  delete or replace nothing. Administrators may change everything, also what was made before the site kept who made it.
 - **Theme**: light / dark follows your system; the moon / sun button switches it, for every module at once.
 - The **Omics Studio** button at the top left of every page (Genome Canvas, GREAT and the admin page too) returns to
   the home page. Each part has its own icon, in the browser tab and in its Mac app: Omics Studio (the home page,
@@ -97,7 +101,7 @@ how many the lab shares ([section 6](#6-shared-data)).
 - **Mark**: **Highlight** then drag over the tracks to shade a region (pick the color next to it; **Clear** removes
   all); **Center guide** draws a line at the center.
 - **Keep and share**: **Favorites** saves the whole view (tracks, locus, highlights) as a named profile in your
-  workspace; **Share** on a Favorite lists it for the lab (others **Load** it or **Save a copy**; only you change it);
+  workspace; **Share** on a Favorite lists it for the lab (others **Load** it or **Save a copy**; only you, or whose workspace it is in, change it);
   **Share** in the top bar copies a link that restores the view; **PNG**, **SVG** and **PDF** (beside Clear) save the canvas with a transparent
   background. Exported figures (here and in the other viewers) are set in Arial.
 - **Links from other modules** open a region with highlights and tracks, e.g.
@@ -232,7 +236,7 @@ coordinates. Without a dataset in the address the page lists your datasets ([sec
   5% of genes (0–1, comparable across samples); **Seurat AddModuleScore** is the mean expression minus control genes
   of similar expression, as in Seurat. The first score of a dataset ranks every cell's genes once (seconds to two
   minutes); later ones take about a second. **Save** keeps a score under a label: it is listed under the box and with
-  the numeric annotations, opens without computing for everyone who has the dataset, and only you can delete it.
+  the numeric annotations, opens without computing for everyone who has the dataset, and only you (or whose workspace it is in) can delete it.
   Saved scores are small files kept by the hub, not written into the dataset.
 - **Export & plots**: the expression of some genes in some cells, as a file or a plot.
   - **Genes**: paste them as for a module score. Leave the box empty for every gene (best as Matrix Market).
@@ -360,7 +364,7 @@ of them can also be added on its own.
 folders, with its folder, format, genome and who loaded it. Tick and **Load selected tracks**. **Only hg38** (the
 genome in view) and **Not in this view** (the tracks you have open) are on by default. Files in Home folders are never
 listed; **×** on a file you shared first takes it off the list. Files marked *saved view* came from share links made
-before the list existed and belong to no one: anyone can take them off.
+before the list existed and belong to no one: an administrator can take them off.
 
 **Tracksets** are listed there too: a named group of files, loaded together as separate tracks or as one **layered**
 track (signal files overlaid in their colors, like UCSC's *Layered H3K27Ac*; the lab has **Layered H3K27ac (ENCODE)**,
@@ -418,8 +422,9 @@ that went into a combined one are listed there (with their own **Rename** / **Re
 
 - **Edit samples** changes a combined dataset later — and the samples of existing projects (e.g. drop or rename a
   section); a project folder itself is not changed, **Restore the folder's samples** undoes it.
-- **Rename** changes the name (not the link). **Remove** takes a dataset out of your workspace; for converted data
-  you may also delete the `.vizhub` folder (kept while a combined dataset or another workspace uses it). Source data is
+- **Rename** changes the name (not the link). It and **Edit samples** show on your own datasets; **Convert again** is for who
+  converted the file or owns it. **Remove** takes a dataset out of your workspace; for converted data
+  you converted you may also delete the `.vizhub` folder (administrators: any; kept while a combined dataset or another workspace uses it). Source data is
   never deleted.
 
 ## 8. Mac apps
@@ -496,18 +501,30 @@ all three) change it:
 pages are tabs in the top bar, next to **Omics Workbench** (which opens the overview: your recent jobs and the servers'
 load). The pipeline pages end with **Where to run**: cards with each server's current CPU, memory and free cores (THOR
 is the default), your account and password on that server (sent encrypted, kept only while the job runs), optional
-environment lines (`conda activate …`) and an e-mail address for when the job ends. Downloads always run on THOR (the
-network matters, not the CPU). Into a shared folder under `/nfs` (writable by everyone, as the lab's folders are) they
-need no account: Omics Studio downloads there itself and the files are writable by everyone too. Only for a folder in
-your home give your THOR account and password. **Check paths on the server** verifies from that server
+environment lines (`conda activate …`) and an e-mail address for when the job ends. Not every server reaches every
+storage: **Browse…** shows the chosen server's folders, as your account there, with shortcuts to its storages. Downloads
+into a new folder on a shared storage (writable by everyone, as the lab's folders are) need no account: leave both fields
+empty; existing files are never changed or replaced. For any other folder give your account and password on that server. **Check paths on the server** verifies from that server
 that the inputs, references, indexes and programs exist and that the output folder can be written; **Show script** shows
 exactly what will run. **Start** opens the job's page: its current step, the live log and Stop. Jobs keep running when you
 close the page, the browser or the app; **Jobs** lists them.
 
 - **Download data**: paste a link, a whole delivery e-mail (Novogene, MedGenome… — host, port, account and password are
   read from it), an `s3://` address, or a GEO / SRA accession; for GEO choose the raw FASTQs (per run) or processed
-  files. Choose the destination and how much of the source's folders to keep, and **Show final paths** before starting.
-  The download tries SFTP, lftp, scp and HTTPS in turn, resumes, retries and checks MD5 sums.
+  files. Choose the server that has the storage you want, the destination on it and how much of the source's folders to keep, and **Show final paths** before starting.
+  The download tries SFTP, lftp, scp and HTTPS in turn, resumes, retries and checks MD5 sums. **Check the destination**
+  also tells whether that server has a program for this source and, for `s3://`, the bucket's AWS profile.
+  After **List files**, a line says whether the delivery is FASTQ (ready to use) or an Illumina run folder to convert, and
+  its folders open on a click, those with FASTQ files first: tick folders or files to download only those.
+- **BCL to FASTQ**: for a delivery of raw BCL files (a run folder with `RunInfo.xml` and `Data/`; deliveries with
+  `.fastq.gz` files do not need it). Give the folder and **Read run**: sequencer, lanes, reads, and whether the copy is
+  complete. Fill the sample table from a sheet found with the run, an uploaded one, cells pasted from Excel, or by hand;
+  a 10x index name (`SI-TT-A1`) is enough for its sequences. Choose the library preset (standard, 10x Gene Expression,
+  ATAC, multiome ATAC), then **Test on one tile**: in a few minutes it shows each sample's share of the reads. A sample
+  without reads, or many undetermined reads, usually means a wrong index or a wrong i5 orientation, and the result says
+  so when it can tell. **Back to the table** keeps everything for the whole conversion with **Start**. The finished
+  job shows the reads per sample and opens the FASTQ folder in Bulk sequencing or Single cell. The output folder
+  must not hold an earlier conversion.
 - **Bulk sequencing**: choose RNA-seq, ChIP-seq, CUT&RUN, CUT&Tag or ATAC-seq and the FASTQ folder, then **Find samples**:
   read pairs and lanes are joined into samples with names you can edit (choosing another folder clears the list). RNA-seq proposes groups (the name without its
   replicate number) and lists every pair of groups for DESeq2 (untick or swap any). ChIP-seq marks input / IgG samples and
