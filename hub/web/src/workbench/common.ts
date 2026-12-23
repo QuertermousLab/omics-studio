@@ -253,7 +253,9 @@ export class RunPanel {
         clearInterval(this.timer);
         return;
       }
-      if (!this.selected) this.selected = store.get('server') || fallback;
+      const known = (id: string) => servers.some((s) => s.id === id);
+      // the server chosen last time, unless it has left the list (Admin → Servers)
+      if (!known(this.selected)) this.selected = known(store.get('server')) ? store.get('server') : fallback;
       $('[data-servers]', this.el).innerHTML = servers.map((s) => serverCard(s, s.id === this.selected)).join('');
       this.select(this.selected, false);
     } catch (err) { $('[data-servers]', this.el).innerHTML = `<span class="err">${esc((err as Error).message)}</span>`; }
