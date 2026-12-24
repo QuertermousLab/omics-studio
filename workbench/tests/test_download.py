@@ -282,6 +282,27 @@ class ParseS3(unittest.TestCase):
         self.assertIn("get-bucket-location --bucket some-other-bucket", p["script"])
         self.assertTrue(bash_syntax_ok(p["script"])[0])
 
+    def test_rclone_log_without_the_sdk_checksum_lines(self):
+        src, _ = only(S3_EXAMPLE)
+        script = download.plan(src, {}, None, "/data/x", {"method": "rclone"})["script"]
+        functions = "\n".join(line for line in script.splitlines()
+                              if line.startswith(("wb_progress() {", "wb_rclone_progress() {")))
+        noise = "SDK 2026/12/23 12:36:57 DEBUG Response has no supported checksum. Not validating response payload."
+        progress = "2026/12/23 12:37:25 NOTICE:     1.500 GiB / 10 GiB, 15%, 50.000 MiB/s, ETA 2m54s"
+        kept = ["2026/12/23 12:36:58 ERROR : a\\b  x.fastq.gz: Failed to copy: 100% *",
+                "SDK 2026/12/23 12:36:58 DEBUG Request attempt 2",
+                "SDK 2026/12/23 12:36:58 WARN Response has no supported checksum. Not validating response payload.",
+                noise + " More", "x " + noise]
+        lines = [noise, kept[0], noise, noise] + kept[1:] + [progress, noise]
+        for status in (0, 3):  # the producer's own exit status is the pipeline's
+            with self.subTest(status=status):
+                proc = subprocess.run(
+                    ["bash", "-c", "set -Eeuo pipefail\n%s\nproducer() { printf '%%s\\n' \"$@\"; return %d; }\n"
+                     "producer \"$@\" 2>&1 | wb_rclone_progress" % (functions, status), "test"] + lines,
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.stdout.splitlines(), kept + [progress, "##WB progress 15"])
+                self.assertEqual((proc.returncode, proc.stderr), (status, ""))
+
 
 class PlanRemote(unittest.TestCase):
     def test_novogene_plan(self):

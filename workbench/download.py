@@ -2852,7 +2852,11 @@ def _s3_script(source, root, preview, options):
               "awk -F': ' 'tolower($1)==\"x-amz-bucket-region\" {print $2}' | tr -d '\\r'); fi\n"
               'WB_REGION=${WB_REGION:-us-east-1}\necho "bucket region: $WB_REGION"\n' % (_q(bucket), bucket))
     s += "export AWS_REGION=$WB_REGION\n"
-    s += ("wb_rclone_progress() { local line p; while IFS= read -r line; do printf '%s\\n' \"$line\"; "
+    # rclone 1.7x lets the AWS SDK print this line for every chunk of a multipart object: thousands bury the log
+    s += ("wb_rclone_progress() { local line p; while IFS= read -r line; do "
+          "case \"$line\" in \"SDK \"????/??/??\" \"??:??:??\" DEBUG Response has no supported checksum. "
+          "Not validating response payload.\") continue ;; esac; "
+          "printf '%s\\n' \"$line\"; "
           "p=$(printf '%s' \"$line\" | sed -n 's/.*, \\([0-9]\\{1,3\\}\\)%,.*/\\1/p'); "
           "if [ -n \"$p\" ]; then wb_progress \"$p\"; fi; done; }\n")
     remote = ":s3,env_auth:%s/%s" % (bucket, key)
