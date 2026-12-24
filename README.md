@@ -40,7 +40,7 @@ screenshots.
 ## Lab server deployment (THOR)
 
 One address for everything: **http://171.65.68.140:8892/**, the home page, with every module directly below it. The checkout
-`/nfs/baldar/quanyiz/vizhub` is the live deployment. Everyone signs in first, with a THOR account or an access password
+`/home/quanyiz/vizhub` is the live deployment. Everyone signs in first, with a THOR account or an access password
 from the admin page ([auth/README.md](auth/README.md)); "keep me signed in" lasts a year.
 
 | URL | What | Served by |
@@ -96,7 +96,7 @@ Genome Canvas keeps its own `genome-canvas/genomecanvas.config.json` (data roots
 ## Layout
 
 ```
-omics-studio/            (on THOR: /nfs/baldar/quanyiz/vizhub)
+omics-studio/            (on THOR: /home/quanyiz/vizhub)
   vizhubctl              status | start | stop | restart [hub|canvas|great|auth|workbench|gateway] | logs | access | install | build
   gateway/apache.conf.in the Apache gateway template (apache.conf is generated; logs in gateway/logs/)
   gateway/gateway.py     the same gateway in Python (used when Apache is not installed)

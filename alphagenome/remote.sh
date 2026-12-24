@@ -3,7 +3,7 @@
 #
 # The key's line in the GPU server's ~/.ssh/authorized_keys forces this script and allows nothing else (no shell, no
 # terminal) apart from forwarding to AlphaGenome's proxy port:
-#   restrict,port-forwarding,permitopen="127.0.0.1:8080",command="/home/quanyiz/baldar/vizhub/alphagenome/remote.sh" ssh-ed25519 …
+#   restrict,port-forwarding,permitopen="127.0.0.1:8080",command="/home/quanyiz/.local/lib/omics-studio/remote.sh" ssh-ed25519 …
 # The command asked for arrives in SSH_ORIGINAL_COMMAND (or as the first argument when run by hand):
 #   status       JSON: the four services, readiness, GPU memory, other users of the model (batch jobs)
 #   start        start everything (deploy/start.sh) in the background and return at once; repeated starts are harmless
@@ -11,7 +11,8 @@
 #   stop-force   stop even then (administrators, after a confirmation on the page)
 #   restart-web  restart AlphaGenome Atlas and the proxy (after the pages or proxy.py changed), when they run and
 #                nothing else uses the model; the GPU workers keep running
-# It lives in Omics Studio's checkout (writable only by its owner), not in AlphaGenome's folder (writable by everyone).
+# The GPU server runs a copy in the account's home (writable only by its owner), not in AlphaGenome's folder (writable by
+# everyone): copy this file there after changing it (alphagenome/README.md).
 set -euo pipefail
 
 ROOT="${ALPHAGENOME_ROOT:-${HOME}/baldar/alphagenome}"

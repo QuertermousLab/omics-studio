@@ -65,7 +65,7 @@ The AAQ is estimated from 5,000 peaks per fold until the full peak references ar
    proxy's port:
 
    ```
-   restrict,port-forwarding,permitopen="127.0.0.1:8080",command="/home/quanyiz/baldar/vizhub/alphagenome/remote.sh" ssh-ed25519 AAAA… omics-studio-alphagenome@THOR
+   restrict,port-forwarding,permitopen="127.0.0.1:8080",command="/home/quanyiz/.local/lib/omics-studio/remote.sh" ssh-ed25519 AAAA… omics-studio-alphagenome@THOR
    ```
 
    With `restrict` the key gets no shell, terminal, agent or X11 forwarding. `command=` runs `remote.sh` whatever
@@ -73,7 +73,9 @@ The AAQ is estimated from 5,000 peaks per fold until the full peak references ar
    `PUBLIC_REST_PORT` of the host's AlphaGenome configuration, which is 18088 on CHAMPAGNE.
 3. `./vizhubctl restart alphagenome`; `./vizhubctl status` checks it.
 
-`remote.sh` lives in this checkout (only its owner can write it), not in AlphaGenome's folder, which everyone can write.
+FREYA runs its own copy of `remote.sh`, `~/.local/lib/omics-studio/remote.sh` (mode 700): this checkout is on THOR's disk,
+and AlphaGenome's folder can be written by everyone. After changing `alphagenome/remote.sh`, copy it there:
+`scp alphagenome/remote.sh quanyiz@<FREYA's address>:.local/lib/omics-studio/remote.sh`.
 
 ## Changes made to AlphaGenome for this (2026-11-20)
 

@@ -11,7 +11,8 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
 ## Layout and where it runs
 
 - Repository https://github.com/QuertermousLab/omics-studio (public; formerly `omics-canvas`, before that `genome-canvas`), branch `main`.
-- THOR (`quanyiz@171.65.68.140`): the checkout `/nfs/baldar/quanyiz/vizhub` **is the live deployment** of
+- THOR (`quanyiz@171.65.68.140`): the checkout `/home/quanyiz/vizhub` (THOR's own disk; moved from
+  `/nfs/baldar/quanyiz/vizhub` on 2026-12-23, where a link to it remains) **is the live deployment** of
   everything on port 8892 (gateway `gateway/apache.conf`, systemd user units, managed with `./vizhubctl`). Server
   settings live in `deploy/site.env` (local; defaults `deploy/site.env.example` = THOR): edit the templates
   `gateway/apache.conf.in` and `deploy/systemd/*.in`, never the generated `gateway/apache.conf` or
@@ -72,11 +73,10 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
 ## Rules
 
 - **Permissions of the checkout** (since 2026-11-13): owned by `quanyiz:quanyiz` and writable by nobody else (`go-w`),
-  `state/auth/` (sessions, access passwords) 700 with its files 600, `state/workbench/settings.json` 600. The rest of
-  `/nfs` is 777 by the lab's choice, and this checkout was too: anyone could have changed the server code or the
-  sign-in database. Keep it locked: never `chmod 777` here. On this Synology (NFS 4.1) a new folder outside a locked
-  one is created 777 and files whose group is `users` refuse `chmod` / `chgrp` even from their owner; `sudo chown -R -h
-  quanyiz:quanyiz <path>` (the user runs sudo) fixes them, then `chmod -R go-w`. The unit templates set `UMask=0022`
+  `state/auth/` (sessions, access passwords) and `state/alphagenome/` (FREYA's SSH key) 700 with their files 600,
+  `state/workbench/settings.json` 600. The lab's `/nfs` is 777, and a recursive `chmod 777` there on 2026-12-23 opened
+  this checkout, the sign-in database and the SSH key to everyone; that is why it moved to the home folder. Never move
+  it back to `/nfs`, never `chmod 777` here, and keep nothing private on `/nfs`. The unit templates set `UMask=0022`
   (systemd's user manager gives 0002) so files the services write stay go-w. Check with
   `find . -perm /022 ! -type l | wc -l` (0).
 

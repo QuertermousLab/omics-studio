@@ -160,12 +160,12 @@ for JupyterLab. Use `gateway-stop` only when both sites may be interrupted. Run
 
 ### Running Temporarily on Another Server
 
-The project directory lives on shared NFS, so another lab server can run the
-same checkout while the main server is unavailable. Start only the backend,
-bound to localhost (the port-8892 Apache gateway is not required):
+The checkout is on the main server's own disk. While that server is down, another lab server can run Genome Canvas from
+a clone, with a copy of `genomecanvas.config.json` and `data/` (neither is in git). Start only the backend, bound to
+localhost (the port-8892 gateway is not required):
 
 ```bash
-cd ~/baldar/vizhub/genome-canvas
+git clone https://github.com/QuertermousLab/omics-studio.git && cd omics-studio/genome-canvas
 ./start.sh --host 127.0.0.1 --port 8000
 ```
 
@@ -176,11 +176,8 @@ ssh -N -L 8892:127.0.0.1:8000 quanyiz@TEMPORARY_SERVER
 ```
 
 Share links created this way point at `localhost`, so they only work for people
-using the same tunnel. Workspaces, Favorites and share links are stored in
-`.genomecanvas/` on NFS and are visible to both servers; stop the temporary
-instance before the main deployment resumes so only one process writes the
-workspace database. No unit files, ports or paths need to change for the main
-server at `http://171.65.68.140:8892/genome-canvas/`.
+using the same tunnel. Workspaces, Favorites and share links are kept in that clone's own `.genomecanvas/`: the main
+server's are not visible there, and new ones do not reach the main server.
 
 ## Interface
 
