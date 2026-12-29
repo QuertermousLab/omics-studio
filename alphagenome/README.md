@@ -13,7 +13,7 @@ holds only Omics Studio's side of it.
 
 | Address | What |
 | --- | --- |
-| `/alphagenome/studio/` | Start and stop, the GPUs' memory, who started it and who uses it |
+| `/alphagenome/studio/` | Start and stop, the GPUs' memory and the other programs holding it, why a start or a prediction failed, who started it and who uses it |
 | `/alphagenome/` | AlphaGenome Atlas while the model runs; otherwise the control page |
 | `/alphagenome/studio-api/status` | `GET`: the state as JSON |
 | `/alphagenome/studio-api/start`, `/stop` | `POST`; `{"force": true}` (administrators) stops it while batch jobs use the model |
@@ -33,6 +33,24 @@ browser ── gateway :8892 ── alphagenome/server.py :8897 (THOR)
 - **Start** runs `remote.sh start` on FREYA, which starts AlphaGenome's `deploy/start.sh` in the background: both
   workers, the proxy and the Atlas. That takes about 1–3 minutes. The page polls until the proxy is ready, opens the
   tunnel and goes to the Atlas.
+- **The GPUs' memory**: other programs share the GPUs (on CHAMPAGNE, root's `dicom_flow` containers). Each GPU card
+  shows its free memory, AlphaGenome's own share and the other programs holding it, by account, short command and
+  memory (`root: dicom_flow.inference.scripts.run, 19.1 GB`). When a GPU leaves AlphaGenome less than
+  `VIZHUB_ALPHAGENOME_GPU_MEMORY_GB` (4 GB; about 3.4 GB at the 131 kb peak, 8.5 GB at 524 kb), the page warns
+  that predictions on that GPU will fail with "out of memory". **Start stays enabled**: the proxy sends requests to
+  both GPUs, and the other GPU keeps working.
+- **When something goes wrong**, the page says what:
+  - *Out of memory*: if a worker logged CUDA out of memory since it started, the status chip says so (`Ready · GPU 1
+    out of memory`), and a notice names the **physical** GPU, when it happened and which programs hold that GPU's
+    memory now. The worker's own message counts GPUs from its `CUDA_VISIBLE_DEVICES`, so its "GPU 0" is
+    `alphagenome-worker@N`'s physical GPU N; `remote.sh` maps it.
+  - *A failed start*: `remote.sh` keeps `deploy/start.sh`'s exit code. The page then shows **Start failed** with the
+    reason: AlphaGenome's own host checks (their lines), the start timing out (which service crashed or is restarting,
+    with its last error, which services are not active, which GPU lacked memory), or another exit code with the
+    log's last lines. The raw start-up log stays below. **Start again** stays possible; **Stop** frees the GPUs if
+    services are still running. A stop forgets the failure.
+  - *A crashed service* (failed, restarting, or restarted by systemd) is named with its last error line.
+  - Only AlphaGenome's own services are ever started or stopped: other programs on the GPUs are only listed.
 - **Idle stop**: if it was started from the page and nobody has predicted anything for
   `VIZHUB_ALPHAGENOME_IDLE_MINUTES` (60), it is stopped. Predictions, gene, motif and variant lookups, and a page load
   all count as use. The Atlas's 15-second health and track-list polls don't count, so a forgotten tab does not keep the
@@ -59,7 +77,7 @@ The AAQ is estimated from 5,000 peaks per fold until the full peak references ar
 ## Setting it up
 
 1. `deploy/site.env`: `VIZHUB_ALPHAGENOME_SSH=quanyiz@<FREYA's address>`, then `./vizhubctl configure --yes` and
-   `./vizhubctl install`. The port and idle settings are `VIZHUB_ALPHAGENOME_*`; see `deploy/site.env.example`.
+   `./vizhubctl install`. The port, idle and GPU memory settings are `VIZHUB_ALPHAGENOME_*`; see `deploy/site.env.example`.
 2. The key: `state/alphagenome/freya_ed25519` (made with `ssh-keygen -t ed25519`; not in git). On FREYA, add its
    public half to `~/.ssh/authorized_keys` of the account that runs AlphaGenome, restricted to this script and the
    proxy's port:
@@ -75,7 +93,8 @@ The AAQ is estimated from 5,000 peaks per fold until the full peak references ar
 
 FREYA runs its own copy of `remote.sh`, `~/.local/lib/omics-studio/remote.sh` (mode 700): this checkout is on THOR's disk,
 and AlphaGenome's folder can be written by everyone. After changing `alphagenome/remote.sh`, copy it there:
-`scp alphagenome/remote.sh quanyiz@<FREYA's address>:.local/lib/omics-studio/remote.sh`.
+`scp alphagenome/remote.sh quanyiz@<FREYA's address>:.local/lib/omics-studio/remote.sh`. CHAMPAGNE (BORDEAUX's GPU server)
+keeps its copy at `~/.omics-studio/remote.sh`.
 
 ## Changes made to AlphaGenome for this (2026-11-20)
 
@@ -96,4 +115,7 @@ and AlphaGenome's folder can be written by everyone. After changing `alphagenome
 
 `python3 -B -m unittest discover -s tests` (also in CI) runs the control server against a fake GPU server. The fake
 `ssh` covers start, the tunnel, the proxy (path kept, cookie dropped), refusing a busy stop, the key options,
-static files and the refused commands of `remote.sh`.
+static files and the refused commands of `remote.sh`. `remote.sh status`, `start` and `stop` also run against fake
+`systemctl`, `nvidia-smi`, `journalctl`, `ps` and `curl` (the other programs per GPU, out-of-memory lines since the
+current start only, a failed start's exit code), and the control server's notices are tested for low memory, out of
+memory and failed starts.

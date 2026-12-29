@@ -79,13 +79,24 @@ h2 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
 .chip.ready::before { background: var(--success); }
 .chip.starting, .chip.stopping { background: var(--amber-soft); color: var(--amber-text); }
 .chip.starting::before, .chip.stopping::before { background: var(--warning); animation: pulse 1.2s ease-in-out infinite; }
-.chip.unknown { background: var(--danger-soft); color: var(--danger); }
-.chip.unknown::before { background: var(--danger); }
+.chip.unknown, .chip.failed { background: var(--danger-soft); color: var(--danger); }
+.chip.unknown::before, .chip.failed::before { background: var(--danger); }
+.chip.warn { background: var(--amber-soft); color: var(--amber-text); }
+.chip.warn::before { background: var(--warning); }
 @keyframes pulse { 50% { opacity: .35; } }
 
 .message { margin: 16px 0 0; padding: 10px 12px; border-radius: var(--radius); background: var(--danger-soft);
   border: 1px solid var(--danger-border); color: var(--text); }
 .message.info { background: var(--accent-soft); border-color: transparent; }
+.notices { display: grid; gap: 10px; margin-top: 16px; }
+.notices:empty { display: none; }
+.notice { padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--danger-border); background: var(--danger-soft);
+  color: var(--text); font-size: 13.5px; overflow-wrap: anywhere; }
+.notice.warning { border-color: transparent; background: var(--amber-soft); }
+.notice b { font-weight: 600; }
+.notice ul { margin: 6px 0 0; padding-left: 18px; color: var(--text-2); display: grid; gap: 3px; }
+.notice code { display: block; margin-top: 8px; padding: 6px 8px; border-radius: var(--radius-sm); background: var(--surface);
+  font: 11.5px/1.45 var(--mono); color: var(--text-3); white-space: pre-wrap; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 18px; }
 .hint { color: var(--text-3); font-size: 13px; }
 
@@ -96,9 +107,17 @@ h2 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
 .gpus { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 16px; }
 .gpu { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: var(--surface-2); }
 .gpu .name { font-size: 12.5px; color: var(--text-3); display: flex; justify-content: space-between; }
-.gpu .bar { height: 8px; border-radius: 4px; background: var(--surface-3); margin-top: 8px; overflow: hidden; }
-.gpu .bar span { display: block; height: 100%; background: var(--accent); }
+.gpu.low { border-color: var(--warning); }
+.gpu .bar { height: 8px; border-radius: 4px; background: var(--surface-3); margin-top: 8px; overflow: hidden; display: flex; }
+.gpu .bar span { display: block; height: 100%; }
+.gpu .own { background: var(--accent); }
+.gpu .other { background: var(--text-4); }
 .gpu .mem { font-family: var(--mono); font-size: 12px; margin-top: 6px; color: var(--text-2); }
+.gpu .legend, .gpu .holders { font-size: 12px; color: var(--text-3); margin-top: 4px; }
+.gpu .holders { list-style: none; padding: 0; margin-bottom: 0; display: grid; gap: 2px; }
+.gpu .holders li:not(.head) { padding-left: 14px; overflow-wrap: anywhere; color: var(--text-2); }
+.gpu .holders .num { font-family: var(--mono); color: var(--text-3); white-space: nowrap; }
+.gpu i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
 
 .log { margin-top: 16px; }
 .log summary { cursor: pointer; color: var(--text-3); font-size: 13px; }

@@ -23,6 +23,12 @@ User documentation: [README.md](README.md). The repository rules in [../AGENTS.m
 - **The GPUs belong to people's work**: never stop AlphaGenome while batch jobs or other programs use it (that is what
   `stop` refuses; `stop-force` is for administrators on the page), and never stop it if it was started by hand on the
   server. Only a page start is stopped automatically.
+- **Other programs on the GPUs** (2026-12-28: root's `dicom_flow` containers on CHAMPAGNE): `remote.sh status` lists
+  them per GPU (`nvidia-smi --query-compute-apps`, account and command from `ps`, AlphaGenome's own cgroup PIDs left
+  out), the workers' CUDA out-of-memory lines since their current start (`journalctl --user`), and the page start's
+  exit code. The page warns below `VIZHUB_ALPHAGENOME_GPU_MEMORY_GB` but **Start stays enabled**, and a failed start is
+  explained, not refused (the user's word: "keep it startable; when the start fails, give the reason"). Never stop or
+  signal programs that are not AlphaGenome's own.
 - **The key**: `state/alphagenome/freya_ed25519` (not in git, 600). The server uses it with `IdentitiesOnly`, never an
   agent or the account's own keys (THOR has no login key for the lab servers since 2026-11-17, by the user's choice).
   It is restricted in FREYA's `authorized_keys` (`restrict,port-forwarding,permitopen,command=remote.sh`). Never widen it,

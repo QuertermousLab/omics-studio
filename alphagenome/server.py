@@ -9,7 +9,7 @@ a GPU server (FREYA) as that account's systemd user services. This server, on th
   - stops it after VIZHUB_ALPHAGENOME_IDLE_MINUTES without use when it was started from the page and nothing else
     (batch SNP predictions, other programs) uses the model.
 
-  /alphagenome/studio/            the control page (status, GPU memory, Start / Stop)
+  /alphagenome/studio/            the control page (status, GPU memory and who holds it, problems, Start / Stop)
   /alphagenome/studio-api/status  GET; /start, /stop POST ({"force": true}: administrators)
   /alphagenome/health             open (vizhubctl status)
   /alphagenome/…                  AlphaGenome Atlas (its pages and API), while it runs; otherwise the control page
@@ -45,6 +45,7 @@ ACTIVITY = re.compile(r"^/alphagenome/(?:$|(?:api|ui-api)/(?:predict|predict_tra
 OTHERS_RECENT = 10 * 60  # someone else used it in the last 10 minutes: only an administrator may stop it
 TYPES = {".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+SERVICE_LABELS = {"ui": "Atlas web server", "proxy": "proxy", "chrombpnet": "ChromBPNet worker"}
 
 
 def log(*parts):
@@ -153,11 +154,122 @@ class Remote:
             log("tunnel closed")
 
 
+# ---------------------------------------------------------------- what went wrong, in words
+
+def gb(mib):
+    return "{:.1f} GB".format((mib or 0) / 1024)
+
+
+def holders(others):
+    """"root: dicom_flow.inference.scripts.run, 19.1 GB; …" for the programs holding a GPU's memory."""
+    return "; ".join("{}: {}{}, {}".format(o.get("user") or "another account", o.get("command") or "a process",
+                                           " ×{}".format(o["count"]) if (o.get("count") or 1) > 1 else "",
+                                           gb(o.get("memory"))) for o in others or [])
+
+
+def service_label(name, info):
+    if name.startswith("worker"):
+        gpu = (info or {}).get("gpu")
+        return "GPU {} worker".format(gpu if gpu is not None else name[-1])
+    return SERVICE_LABELS.get(name, name)
+
+
+def gpu_report(gpus, need_mib):
+    """The GPUs with what AlphaGenome has or could have on each (free memory plus its own) and whether that is less
+    than it needs (low: predictions on that GPU fail with "out of memory")."""
+    out = []
+    for g in gpus or []:
+        g = dict(g)
+        free = g.get("free")
+        if free is None:
+            free = max(0, (g.get("total") or 0) - (g.get("used") or 0))
+        g["free"] = free
+        g["available"] = free + (g.get("own") or 0)
+        g["others"] = g.get("others") or []
+        g["low"] = bool(need_mib and g.get("total") and g["available"] < need_mib)
+        out.append(g)
+    return out
+
+
+def service_problems(remote_state):
+    """Services that crashed since they started: failed, restarting after a crash, or restarted by systemd."""
+    out = []
+    for name, info in ((remote_state or {}).get("serviceInfo") or {}).items():
+        state, sub, restarts = info.get("state"), info.get("sub"), info.get("restarts") or 0
+        if not (state == "failed" or sub == "auto-restart" or restarts):
+            continue
+        label = service_label(name, info)
+        if state == "failed":
+            text = "The {} failed".format(label)
+            how = [x for x in (info.get("result") if info.get("result") not in ("", "success") else "",
+                               "exit status {}".format(info["exitStatus"]) if info.get("exitStatus") else "") if x]
+            if how:
+                text += " ({})".format(", ".join(how))
+        elif sub == "auto-restart":
+            text = "The {} crashed and is being restarted".format(label)
+        else:
+            text = "The {} crashed".format(label)
+        if restarts:
+            text += "; systemd restarted it {} time{}".format(restarts, "" if restarts == 1 else "s")
+        if info.get("error"):
+            text += ". Its last error: " + info["error"]
+        out.append({"service": name, "label": label, "state": state, "restarts": restarts, "error": info.get("error"),
+                    "errorAt": info.get("errorAt"), "text": text})
+    return out
+
+
+def oom_report(remote_state, gpus):
+    """CUDA out-of-memory lines the services logged since they started, by physical GPU, with the programs that hold
+    that GPU's memory now (a worker counts GPUs from its own CUDA_VISIBLE_DEVICES: its "GPU 0" is its physical GPU)."""
+    out = []
+    infos = (remote_state or {}).get("serviceInfo") or {}
+    for o in (remote_state or {}).get("oom") or []:
+        gpu = o.get("gpu")
+        held = next((g for g in gpus if g.get("index") == gpu), {}) if gpu is not None else {}
+        out.append(dict(o, label=service_label(o.get("service", ""), infos.get(o.get("service"))),
+                        others=held.get("others") or [], free=held.get("free")))
+    return out
+
+
+def explain_failure(remote_state, name, gpus, problems):
+    """A failed start in words: why deploy/start.sh gave up, from its exit code, its log and the services' state."""
+    s = remote_state or {}
+    start = s.get("start") or {}
+    if start.get("hostChecks") is not None:
+        return {"title": "AlphaGenome's own checks failed on {}, so nothing was started.".format(name),
+                "details": start.get("hostChecks") or start.get("lastLines") or []}
+    details = []
+    if start.get("timedOut"):
+        title = "AlphaGenome was not ready {} seconds after Start.".format(start["timedOut"])
+    else:
+        # an unexpected end: its own last words come first
+        title = "AlphaGenome's start script (deploy/start.sh) ended with exit code {}.".format(start.get("exit"))
+        details += start.get("lastLines") or []
+    details += [p["text"] for p in problems]
+    listed = {p["service"] for p in problems}
+    for svc, info in (s.get("serviceInfo") or {}).items():
+        if svc not in listed and svc != "chrombpnet" and info.get("state") not in ("active", None):
+            details.append("The {} is {}{}.".format(service_label(svc, info), info.get("state") or "unknown",
+                                                   " ({})".format(info["sub"]) if info.get("sub") not in (None, "", "dead") else ""))
+    for g in gpus:
+        if g.get("low"):
+            details.append("GPU {} had {} free{}.".format(g["index"], gb(g["available"]),
+                                                          ", held by " + holders(g["others"]) if g["others"] else ""))
+    if not details:
+        details = list(start.get("lastLines") or [])
+    if s.get("running"):
+        details.append("Its services are still running: if they finish loading, this page turns Ready by itself. "
+                       "Start waits for them again; Stop frees the GPUs.")
+    return {"title": title, "details": details}
+
+
 class Controller:
     """What the page shows and does: the GPU server's state, who started and who uses AlphaGenome, idle stop."""
 
-    def __init__(self, remote, state_dir, idle_minutes, name):
+    def __init__(self, remote, state_dir, idle_minutes, name, memory_gb=4.0):
         self.remote, self.name = remote, name
+        # what AlphaGenome needs free on each GPU: less, and its predictions there fail with "out of memory"
+        self.memory_gb = max(0.0, float(memory_gb))
         self.idle = max(0, int(idle_minutes)) * 60
         self.state_file = Path(state_dir) / "control.json"
         self.lock = threading.Lock()
@@ -222,7 +334,11 @@ class Controller:
             return "unknown"
         if s.get("ready"):
             return "ready"
-        if s.get("starting") or (s.get("running") and not s.get("ready")):
+        if s.get("starting"):
+            return "starting"
+        if (s.get("start") or {}).get("exit"):
+            return "failed"  # the page's last start gave up (deploy/start.sh's exit code); a stop forgets it
+        if s.get("running"):
             return "starting"
         return "stopped"
 
@@ -237,9 +353,17 @@ class Controller:
             fromPage = bool(self.memory.get("startedBy"))
             me = (identity or {}).get("user") or "you"
             others = sorted(u for u, t in users.items() if u != me and now - t < OTHERS_RECENT)
+            gpus = gpu_report(s.get("gpus"), self.memory_gb * 1024)
+            # what went wrong since the services started (shown while they run, and after a failed start)
+            current = phase in ("ready", "starting", "failed") or bool(s.get("running"))
+            problems = service_problems(s) if current else []
             return {
                 "name": self.name, "phase": phase, "error": self.error, "checked": self.checked,
-                "host": s.get("host"), "services": s.get("services"), "gpus": s.get("gpus") or [],
+                "host": s.get("host"), "services": s.get("services"), "gpus": gpus,
+                "memoryNeedGb": self.memory_gb,
+                "oom": oom_report(s, gpus) if current else [],
+                "problems": problems,
+                "failure": explain_failure(s, self.name, gpus, problems) if phase == "failed" else None,
                 "modelUsers": s.get("users") or [], "startLog": s.get("startLog") if phase != "ready" else "",
                 "tunnel": self.remote.tunnel_alive(),
                 "startedBy": self.memory.get("startedBy"), "startedAt": self.memory.get("startedAt"),
@@ -333,8 +457,8 @@ class Controller:
             # stopped outside the page (by hand on the GPU server, a reboot): forget the page's start, so that a later
             # start by hand is never stopped for being idle. Only a status asked for after the page's start counts
             # (remote.sh reports "starting" from the moment its start returns).
-            if (self.memory.get("startedBy") and not self.action and self.phase() == "stopped"
-                    and self.asked > (self.memory.get("startedAt") or 0)):
+            if (self.memory.get("startedBy") and not self.action and self.phase() in ("stopped", "failed")
+                    and not s.get("running") and self.asked > (self.memory.get("startedAt") or 0)):
                 log("stopped outside the page: forgetting the start by", self.memory["startedBy"])
                 for k in ("startedBy", "startedAt", "lastUsed"):
                     self.memory.pop(k, None)
@@ -578,12 +702,14 @@ def main():
     ap.add_argument("--remote-port", type=int, default=8080, help="AlphaGenome's proxy port on the GPU server")
     ap.add_argument("--tunnel-port", type=int, default=8898, help="this machine's end of the tunnel (127.0.0.1)")
     ap.add_argument("--idle-minutes", type=int, default=60, help="stop after this long without use (0: never)")
+    ap.add_argument("--gpu-memory-gb", type=float, default=4.0,
+                    help="free memory AlphaGenome needs on each GPU; the page warns when a GPU has less (0: never)")
     ap.add_argument("--state", default=str(REPO / "state" / "alphagenome"))
     a = ap.parse_args()
     Path(a.state).mkdir(parents=True, exist_ok=True)
     os.chmod(a.state, 0o700)
     remote = Remote(a.remote, a.key, a.remote_port, a.tunnel_port, a.ssh_port)
-    controller = Controller(remote, a.state, a.idle_minutes, a.name)
+    controller = Controller(remote, a.state, a.idle_minutes, a.name, a.gpu_memory_gb)
     server = Server((a.host, a.port), Handler)
     server.sign_in = load_sign_in()
     server.controller = controller

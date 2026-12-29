@@ -15,7 +15,7 @@
       document.documentElement.dataset.theme = dark ? "dark" : "light";
     })();
   </script>
-  <link rel="stylesheet" href="control.css?v=20261120.2">
+  <link rel="stylesheet" href="control.css?v=20261228.1">
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -49,6 +49,8 @@
 
       <p class="message" id="message" hidden></p>
 
+      <div class="notices" id="notices"></div>
+
       <div class="actions">
         <button class="primary-button" id="start" type="button" hidden>Start AlphaGenome</button>
         <a class="primary-button" id="open" href="/alphagenome/" hidden>Open AlphaGenome Atlas</a>
@@ -71,6 +73,9 @@
       <ul>
         <li><b>Start</b> loads the model on both GPUs (about 1–3 minutes). The page follows it and opens the Atlas
           when it is ready.</li>
+        <li>Other programs share the GPUs. Each GPU card lists them with the memory they hold. When a GPU has less free
+          memory than AlphaGenome needs, the page warns: you can still start it, but predictions on that GPU fail with
+          “out of memory”. If a start fails, or a GPU runs out of memory later, the page says why.</li>
         <li>It <b>stops by itself</b> after <span id="idle-text">an hour</span> without predictions, and the GPUs are
           freed. Open Atlas pages do not keep it running; batch SNP predictions on the server do.</li>
         <li><b>Stop</b> frees the GPUs at once. If someone else used it in the last 10 minutes, or a batch job is
@@ -80,6 +85,6 @@
       </ul>
     </section>
   </main>
-  <script type="module" src="control.mjs?v=20261120.2"></script>
+  <script type="module" src="control.mjs?v=20261228.1"></script>
 </body>
 </html>

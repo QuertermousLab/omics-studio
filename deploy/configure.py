@@ -47,6 +47,7 @@ SETTINGS = [
     ('VIZHUB_ALPHAGENOME_NAME', 'alphagenome-name', "The GPU server's name on the page"),
     ('VIZHUB_ALPHAGENOME_REMOTE_PORT', 'alphagenome-remote-port', "AlphaGenome's proxy port on the GPU server"),
     ('VIZHUB_ALPHAGENOME_IDLE_MINUTES', 'alphagenome-idle-minutes', 'Stop AlphaGenome after this many minutes without use (0: never)'),
+    ('VIZHUB_ALPHAGENOME_GPU_MEMORY_GB', 'alphagenome-gpu-memory-gb', 'Free GPU memory (GB) AlphaGenome needs on each GPU: the page warns below it (0: never)'),
     ('VIZHUB_SIGN_IN', 'sign-in', 'Ask everyone to sign in ({server} account or access password): on / off'),
     ('VIZHUB_JUPYTER_PORT', 'jupyter-port', 'JupyterLab port behind the gateway (empty: none)'),
     ('VIZHUB_JUPYTER_BIN', 'jupyter-bin', 'JupyterLab executable'),
@@ -88,6 +89,8 @@ def valid(key, value):
         return value in ('auto', 'apache', 'python')
     if key == 'VIZHUB_ALPHAGENOME_IDLE_MINUTES':
         return value.isdigit()
+    if key == 'VIZHUB_ALPHAGENOME_GPU_MEMORY_GB':
+        return bool(re.fullmatch(r'[0-9]+(\.[0-9]+)?', value))
     if key == 'VIZHUB_ALPHAGENOME_SSH':
         return value == '' or bool(re.fullmatch(r'[A-Za-z0-9._-]+@[A-Za-z0-9.:_-]+', value))
     if key == 'VIZHUB_SIGN_IN':

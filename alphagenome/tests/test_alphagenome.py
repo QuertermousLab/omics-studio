@@ -50,7 +50,7 @@ FAKE_SSH = textwrap.dedent('''\
         print(json.dumps({"host": "fake-gpu", "port": 8080, "running": on, "ready": ready, "starting": on and not ready,
             "services": {k: ("active" if on else "inactive") for k in ("worker0", "worker1", "ui", "proxy")},
             "gpus": [{"index": 0, "name": "NVIDIA L4", "used": 15000 if on else 0, "total": 23034, "util": 3}],
-            "users": st["users"], "startLog": ""}))
+            "users": st["users"], "startLog": "", **st.get("extra", {})}))
     elif word == "start":
         st.update(on=True, t=time.time()); json.dump(st, open(f, "w")); print('{"started": true}')
     elif word in ("stop", "stop-force"):
@@ -181,6 +181,20 @@ class ControlServer(unittest.TestCase):
         s = self.wait_for(lambda s: s["phase"] == "stopped")
         self.assertFalse(s["tunnel"])
         self.assertIn("stopped", [e["what"] for e in s["events"]])
+
+    def test_low_memory_warns_but_start_stays(self):
+        gpus = [{"index": 0, "name": "NVIDIA L4", "used": 7483, "total": 23034, "util": 0, "own": 0, "free": 15083,
+                 "others": [{"user": "root", "command": "dicom_flow.processing", "memory": 7440, "count": 12}]},
+                {"index": 1, "name": "NVIDIA L4", "used": 19585, "total": 23034, "util": 93, "own": 0, "free": 2981,
+                 "others": [{"user": "root", "command": "dicom_flow.inference.scripts.run", "memory": 19578, "count": 1}]}]
+        (self.dir / "remote.json").write_text(json.dumps({"on": False, "t": 0, "users": [], "extra": {"gpus": gpus}}))
+        s = self.wait_for(lambda s: s["checked"] and s["gpus"] and "others" in s["gpus"][0])
+        self.assertEqual(s["phase"], "stopped")
+        self.assertEqual(s["memoryNeedGb"], 4.0)
+        self.assertEqual([g["low"] for g in s["gpus"]], [False, True])
+        self.assertEqual(s["gpus"][1]["others"][0]["command"], "dicom_flow.inference.scripts.run")
+        code, out = self.post("/alphagenome/studio-api/start")  # a warning, not a refusal
+        self.assertEqual(code, 200, out)
 
     def test_busy_model_is_not_stopped(self):
         (self.dir / "remote.json").write_text(json.dumps({"on": True, "t": 0, "users": [{"what": "batch job (x)", "count": 1}]}))
@@ -351,6 +365,269 @@ class StartedOutsideThePage(unittest.TestCase):
         self.tick()
         self.assertEqual(self.remote.state, "stopped")
         self.assertIn("stop", self.remote.calls)
+
+
+class Problems(unittest.TestCase):
+    """What the page is told when the GPUs lack memory, a worker ran out of it, or the start failed."""
+
+    def setUp(self):
+        sys.path.insert(0, str(APP))
+        import server
+        self.server = server
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved_log, server.log = server.log, lambda *a: None
+        self.remote = FakeRemote()
+        self.ctl = server.Controller(self.remote, self.tmp.name, idle_minutes=60, name="CHAMPAGNE", memory_gb=4)
+
+    def tearDown(self):
+        self.server.log = self.saved_log
+        self.tmp.cleanup()
+
+    GPUS = [{"index": 0, "name": "NVIDIA L4", "used": 9400, "total": 23034, "util": 5, "own": 1900, "free": 13600,
+             "others": [{"user": "root", "command": "dicom_flow.processing", "memory": 7440, "count": 12}]},
+            {"index": 1, "name": "NVIDIA L4", "used": 22900, "total": 23034, "util": 100, "own": 1900, "free": 70,
+             "others": [{"user": "root", "command": "dicom_flow.inference.scripts.run", "memory": 19578, "count": 1}]}]
+
+    def state(self, **extra):
+        base = {"host": "gpu", "services": {"worker0": "active", "worker1": "active", "ui": "active", "proxy": "active"},
+                "running": True, "ready": True, "starting": False, "gpus": self.GPUS, "users": [], "startLog": "",
+                "serviceInfo": {}, "oom": [], "start": {"at": 1.0, "exit": 0, "ended": 2.0}}
+        base.update(extra)
+        self.ctl.remote_state = base
+        return self.ctl.status({"user": "alice"})
+
+    def test_memory_of_each_gpu(self):
+        s = self.state()
+        self.assertEqual([g["available"] for g in s["gpus"]], [15500, 1970])  # free + AlphaGenome's own
+        self.assertEqual([g["low"] for g in s["gpus"]], [False, True])
+        self.assertEqual(self.server.holders(s["gpus"][0]["others"]), "root: dicom_flow.processing ×12, 7.3 GB")
+        self.ctl.memory_gb = 0  # no warning at all
+        self.assertFalse(any(g["low"] for g in self.ctl.status(None)["gpus"]))
+
+    def test_out_of_memory_names_the_physical_gpu_and_who_holds_it(self):
+        oom = [{"service": "worker1", "gpu": 1, "count": 8, "first": 100.0, "last": 160.0,
+                "line": "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 384.00 MiB. GPU 0 has ..."}]
+        s = self.state(oom=oom, serviceInfo={"worker1": {"state": "active", "sub": "running", "gpu": 1}})
+        self.assertEqual(s["phase"], "ready")
+        self.assertEqual(len(s["oom"]), 1)
+        self.assertEqual(s["oom"][0]["gpu"], 1)
+        self.assertEqual(s["oom"][0]["label"], "GPU 1 worker")
+        self.assertEqual(s["oom"][0]["others"][0]["command"], "dicom_flow.inference.scripts.run")
+        self.assertEqual(s["oom"][0]["first"], 100.0)
+        # a stopped AlphaGenome's old out-of-memory lines are history
+        s = self.state(oom=oom, running=False, ready=False, start={"at": None, "exit": None, "ended": None})
+        self.assertEqual((s["phase"], s["oom"]), ("stopped", []))
+
+    def test_failed_start_in_words(self):
+        info = {"worker0": {"state": "active", "sub": "running", "gpu": 0},
+                "worker1": {"state": "activating", "sub": "auto-restart", "result": "exit-code", "restarts": 3,
+                            "exitStatus": 1, "gpu": 1, "error": "torch.OutOfMemoryError: CUDA out of memory."},
+                "ui": {"state": "active", "sub": "running"}, "proxy": {"state": "activating", "sub": "start"}}
+        s = self.state(ready=False, serviceInfo=info,
+                       start={"at": 1.0, "exit": 1, "ended": 190.0, "timedOut": 180, "hostChecks": None,
+                              "lastLines": ["Waiting for both GPU workers and the web UI.... timed out after 180 seconds."]})
+        self.assertEqual(s["phase"], "failed")
+        self.assertIn("not ready 180 seconds after Start", s["failure"]["title"])
+        details = " | ".join(s["failure"]["details"])
+        self.assertIn("GPU 1 worker crashed and is being restarted; systemd restarted it 3 times", details)
+        self.assertIn("torch.OutOfMemoryError", details)
+        self.assertIn("The proxy is activating (start)", details)
+        self.assertIn("GPU 1 had 1.9 GB free, held by root: dicom_flow.inference.scripts.run, 19.1 GB", details)
+        self.assertIn("still running", details)
+        self.assertEqual([p["service"] for p in s["problems"]], ["worker1"])
+        # Start stays possible: a new start is sent to the GPU server
+        self.assertTrue(self.ctl.start({"user": "bob"})["ok"])
+        self.assertIn("start", self.remote.calls)
+
+    def test_host_checks_and_other_exit_codes(self):
+        s = self.state(ready=False, running=False, start={"at": 1.0, "exit": 1, "ended": 5.0, "timedOut": None,
+                                                         "hostChecks": ["Python cannot be executed on gpu: /x/python"],
+                                                         "lastLines": ["Host checks failed; startup did not proceed."]})
+        self.assertEqual(s["phase"], "failed")
+        self.assertIn("own checks failed on CHAMPAGNE", s["failure"]["title"])
+        self.assertEqual(s["failure"]["details"], ["Python cannot be executed on gpu: /x/python"])
+        s = self.state(ready=False, running=False, start={"at": 1.0, "exit": 7, "ended": 5.0, "timedOut": None,
+                                                         "hostChecks": None, "lastLines": ["something broke"]})
+        self.assertIn("exit code 7", s["failure"]["title"])
+        self.assertIn("something broke", s["failure"]["details"])
+
+    def test_a_failed_page_start_is_forgotten_when_nothing_runs(self):
+        self.remote.state = "stopped"
+        self.ctl.memory.update({"startedBy": "alice", "startedAt": 1.0, "lastUsed": 1.0})
+        self.ctl.remote_state = {"running": False, "ready": False, "starting": False, "start": {"exit": 1}}
+        self.ctl.asked = 2.0
+        self.ctl.checked = time.time()
+        self.ctl.tick()
+        self.assertIsNone(self.ctl.memory.get("startedBy"))
+
+
+FAKE_TOOLS = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    # systemctl, nvidia-smi, journalctl, ps, curl and ss of a fake GPU server, from $FAKE_GPU (JSON)
+    import json, os, sys, time
+    d = json.load(open(os.environ["FAKE_GPU"]))
+    tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+    unit = lambda u: u.replace(".service", "")
+    if tool == "systemctl":
+        if "is-active" in args:
+            print(d["units"].get(unit(args[-1]), {}).get("ActiveState", "inactive"))
+        elif "ControlGroup" in args:
+            name = unit(args[-1])
+            # the path leads from /sys/fs/cgroup to this test's folder
+            print("/../../.." + os.path.join(os.environ["FAKE_DIR"], "cg", name) if name in d.get("pids", {}) else "")
+        elif "show" in args:
+            blocks = []
+            for u in [a for a in args if a.endswith(".service")]:
+                p = dict(d["units"].get(unit(u), {}))
+                ago = p.pop("startedAgo", None)
+                p["InactiveExitTimestampMonotonic"] = int((time.monotonic() - ago) * 1e6) if ago else 0
+                blocks.append("\\n".join("{}={}".format(k, v) for k, v in p.items()))
+            print("\\n\\n".join(blocks))
+    elif tool == "nvidia-smi":
+        print("\\n".join(d["apps"] if any(a.startswith("--query-compute-apps") for a in args) else d["gpus"]))
+    elif tool == "journalctl":
+        since = float(args[args.index("--since") + 1].lstrip("@"))
+        for ago, text in d["journal"].get(unit(args[args.index("-u") + 1]), []):
+            t = time.time() - ago
+            if t >= since:
+                print("%.6f fake-gpu run_worker.sh[200]: %s" % (t, text))
+    elif tool == "ps":
+        fmt = args[args.index("-eo") + 1]
+        for pid, ppid, user, cmd in d["ps"]:
+            print("%d %d %s %s" % (pid, ppid, user, cmd) if fmt.startswith("pid") else "%s %s" % (user, cmd))
+    elif tool == "curl":
+        print(json.dumps(d.get("ready")))
+''')
+
+
+class RemoteStatus(unittest.TestCase):
+    """remote.sh itself (status, start, stop) on a fake GPU server: fake systemctl, nvidia-smi, journalctl, ps, curl,
+    ss and a fake AlphaGenome folder."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        bin_dir = self.dir / "bin"
+        bin_dir.mkdir()
+        tool = bin_dir / "fake-tool"
+        tool.write_text(FAKE_TOOLS)
+        tool.chmod(0o755)
+        for name in ("systemctl", "nvidia-smi", "journalctl", "ps", "curl", "ss"):
+            (bin_dir / name).symlink_to(tool)
+        deploy = self.dir / "ag" / "deploy"
+        deploy.mkdir(parents=True)
+        (deploy / "common.sh").write_text(textwrap.dedent('''\
+            PUBLIC_HOST=127.0.0.1 PUBLIC_REST_PORT=18088 GPU0_REST_PORT=18080 GPU1_REST_PORT=18081
+            GPU0_GRPC_PORT=50051 GPU1_GRPC_PORT=50052 ALPHAGENOME_HOSTNAME=fake-gpu
+        '''))
+        (deploy / "start.sh").write_text("echo Checking AlphaGenome runtime\necho 'Waiting.... timed out after 180 seconds.' >&2\n"
+                                         "echo 'Startup diagnostics for fake-gpu:'\necho 'alphagenome-worker@1.service failed'\nexit 1\n")
+        (deploy / "stop.sh").write_text("echo stopped\n")
+        (self.dir / "run").mkdir()
+        self.data = {
+            "units": {
+                "alphagenome-worker@0": {"ActiveState": "active", "SubState": "running", "Result": "success",
+                                         "NRestarts": 0, "ExecMainStatus": 0, "startedAgo": 120},
+                "alphagenome-worker@1": {"ActiveState": "activating", "SubState": "auto-restart", "Result": "exit-code",
+                                         "NRestarts": 2, "ExecMainStatus": 1, "startedAgo": 120},
+                "alphagenome-ui": {"ActiveState": "active", "SubState": "running", "startedAgo": 120},
+                "alphagenome-proxy": {"ActiveState": "active", "SubState": "running", "startedAgo": 120},
+                "alphagenome-chrombpnet": {"ActiveState": "inactive", "SubState": "dead"},
+            },
+            "pids": {"alphagenome-worker@0": [100, 101], "alphagenome-worker@1": [200]},
+            "gpus": ["0, NVIDIA L4, 9400, 23034, 5, GPU-aaa, 13600", "1, NVIDIA L4, 22900, 23034, 100, GPU-bbb, 70"],
+            "apps": ["GPU-aaa, 101, 1900", "GPU-aaa, 301, 620", "GPU-aaa, 302, 620",
+                     "GPU-bbb, 200, 1900", "GPU-bbb, 400, 19578", "GPU-bbb, 999, 300"],
+            "ps": [[100, 1, "quanyiz", "bash run_worker.sh 0"], [101, 100, "quanyiz", "python -m alphagenome_pytorch.serve"],
+                   [200, 1, "quanyiz", "python -m alphagenome_pytorch.serve"],
+                   [299, 1, "root", "python3 -m dicom_flow.processing.scripts.dicom_processing"],
+                   [301, 299, "root", "/usr/local/bin/python3 -c from multiprocessing.spawn import spawn_main; spawn_main(tracker_fd=6) --multiprocessing-fork"],
+                   [302, 299, "root", "/usr/local/bin/python3 -c from multiprocessing.spawn import spawn_main; spawn_main(tracker_fd=7) --multiprocessing-fork"],
+                   [400, 1, "root", "python3 -W ignore -m dicom_flow.inference.scripts.run"]],
+            "journal": {
+                "alphagenome-worker@1": [
+                    [3600, "torch.OutOfMemoryError: CUDA out of memory (an older run: not counted)"],
+                    [100, "INFO alphagenome_pytorch.extensions.serving.cli - REST ready"],
+                    [90, "[W1228 22:38:48 CUDACachingAllocator.cpp:508] expandable_segments: memory mapping failed with OOM on device 0"],
+                    [80, "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 384.00 MiB. GPU 0 has a total capacity of 22.04 GiB"],
+                ],
+                "alphagenome-worker@0": [[100, "INFO alphagenome_pytorch.extensions.serving.cli - REST ready"]],
+            },
+            "ready": {"ready": False, "healthy": 1},
+        }
+        self.write()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self):
+        (self.dir / "gpu.json").write_text(json.dumps(self.data))
+        for unit, pids in self.data["pids"].items():
+            folder = self.dir / "cg" / unit
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "cgroup.procs").write_text("".join("{}\n".format(p) for p in pids))
+
+    def remote(self, word):
+        env = dict(os.environ, PATH=str(self.dir / "bin") + os.pathsep + os.environ.get("PATH", ""),
+                   ALPHAGENOME_ROOT=str(self.dir / "ag"), XDG_RUNTIME_DIR=str(self.dir / "run"),
+                   FAKE_GPU=str(self.dir / "gpu.json"), FAKE_DIR=str(self.dir), SSH_ORIGINAL_COMMAND=word)
+        env.pop("SSH_ORIGINAL_COMMAND" if word is None else "", None)
+        p = subprocess.run(["bash", str(APP / "remote.sh")], env=env, capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def status(self):
+        code, out, err = self.remote("status")
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_status_names_who_holds_each_gpu_and_what_went_wrong(self):
+        s = self.status()
+        g0, g1 = s["gpus"]
+        self.assertEqual((g0["free"], g0["own"], g1["own"]), (13600, 1900, 1900))
+        self.assertEqual(g0["others"], [{"user": "root", "command": "dicom_flow.processing.scripts.dicom_processing",
+                                         "memory": 1240, "count": 2}])  # multiprocessing workers: their parent's name
+        self.assertEqual(g1["others"][0], {"user": "root", "command": "dicom_flow.inference.scripts.run",
+                                           "memory": 19578, "count": 1})
+        self.assertEqual(g1["others"][1]["user"], "another account")  # a process ps does not show
+        # AlphaGenome's own processes are never listed as others
+        self.assertNotIn("alphagenome_pytorch.serve", json.dumps(s["gpus"]))
+        # out of memory since the current start only, on the worker's physical GPU
+        self.assertEqual(len(s["oom"]), 1)
+        oom = s["oom"][0]
+        self.assertEqual((oom["service"], oom["gpu"], oom["count"]), ("worker1", 1, 2))
+        self.assertLess(oom["first"], oom["last"])
+        self.assertIn("Tried to allocate 384.00 MiB", oom["line"])
+        w1 = s["serviceInfo"]["worker1"]
+        self.assertEqual((w1["sub"], w1["restarts"], w1["gpu"]), ("auto-restart", 2, 1))
+        self.assertTrue(w1["error"].startswith("torch.OutOfMemoryError: CUDA out of memory. Tried"))
+        self.assertNotIn("error", s["serviceInfo"]["worker0"])
+        self.assertAlmostEqual(s["serviceInfo"]["worker0"]["since"], time.time() - 120, delta=5)
+        self.assertNotIn("since", s["serviceInfo"]["chrombpnet"])
+        self.assertEqual(s["start"], {"at": None, "exit": None, "ended": None})
+        self.assertFalse(s["ready"])
+
+    def test_a_failed_start_keeps_its_exit_code_and_key_lines_until_a_stop(self):
+        code, out, err = self.remote("start")
+        self.assertEqual((code, json.loads(out)), (0, {"started": True}), err)
+        exit_file = self.dir / "run" / "alphagenome-omics-studio-start.exit"
+        for _ in range(100):
+            if exit_file.exists() and exit_file.read_text().strip():
+                break
+            time.sleep(0.1)
+        start = self.status()["start"]
+        self.assertEqual(start["exit"], 1)
+        self.assertEqual(start["timedOut"], 180)
+        self.assertIsNone(start["hostChecks"])
+        self.assertIsNotNone(start["at"])
+        self.assertIn("timed out after 180 seconds", start["lastLines"][-1])
+        self.assertNotIn("alphagenome-worker@1.service failed", start["lastLines"])  # the diagnostics are left out
+        for unit in self.data["units"].values():  # nothing uses the model: stop goes ahead
+            unit.update(ActiveState="inactive")
+        self.write()
+        code, out, err = self.remote("stop")
+        self.assertEqual(code, 0, err + out)
+        self.assertFalse(exit_file.exists())
+        self.assertIsNone(self.status()["start"]["exit"])
 
 
 class NotSetUp(unittest.TestCase):
