@@ -1,6 +1,7 @@
 import http.client
 import importlib.util
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -12,6 +13,8 @@ import server
 from workspace_store import WorkspaceStore, manual_workspace_id
 
 AUTH = Path(server.APP_DIR).parent / "auth" / "sessions.py"
+# the texts name this server: not the machine the tests run on
+os.environ["VIZHUB_SERVER_LABEL"] = "THOR"
 
 
 @unittest.skipUnless(AUTH.is_file(), "needs ../auth (the Omics Canvas repository)")
@@ -194,6 +197,14 @@ class RightsTests(unittest.TestCase):
                     self.check(who, who in may, self.ask(who, "DELETE", "/api/workspaces/" + key),
                                "THOR account to" if who == "guest" else "Only its creator or an administrator can delete")
                     self.assertEqual(self.workspaces.get_manual(key) is None, who in may)
+
+    def test_a_refusal_names_this_server(self):
+        key = self.ask("alice", "POST", "/api/workspaces", {"name": "Lab"})[1]["workspace"]["id"]
+        with mock.patch.dict(os.environ, {"VIZHUB_SERVER_LABEL": "BORDEAUX"}):
+            status, answer = self.ask("guest", "DELETE", "/api/workspaces/" + key)
+        self.assertEqual(status, 403)
+        self.assertIn("Sign in with your BORDEAUX account to ", answer["error"])
+        self.assertNotIn("THOR", answer["error"])
 
     def test_made_again_keeps_its_creator(self):
         key = self.ask("alice", "POST", "/api/workspaces", {"name": "Lab"})[1]["workspace"]["id"]

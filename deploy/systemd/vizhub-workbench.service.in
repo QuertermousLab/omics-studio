@@ -15,6 +15,8 @@ UMask=0022
 # jobs run detached (setsid) in their own process groups: stopping the service never stops them
 KillMode=process
 Environment=PYTHONUNBUFFERED=1
+# this server's name on the pages and in messages (deploy/site.env; empty there = made from the host name)
+Environment=VIZHUB_SERVER_LABEL=@VIZHUB_SERVER_LABEL@
 # Omics Studio sign-in (VIZHUB_SIGN_IN in deploy/site.env): the sessions it checks; empty = no sign-in
 Environment=OMICS_CANVAS_AUTH=@VIZHUB_AUTH_STATE@
 

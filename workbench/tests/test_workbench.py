@@ -189,6 +189,31 @@ class Permissions(unittest.TestCase):
         self.assertNotEqual(remote.Target(s, "u").control_path(), remote.Target(s, "u", "a").control_path())
 
 
+class ThisServer(unittest.TestCase):
+    """The name of this machine until Admin → Servers saves a list."""
+
+    def listed(self, folder, host, label):
+        with mock.patch("socket.gethostname", return_value=host), mock.patch.dict(os.environ, {"VIZHUB_SERVER_LABEL": label}):
+            app = server.App(folder, "", 60)
+            with mock.patch.object(server.jobs_module, "send_mail") as send:
+                app.api("POST", "mail-test", {}, lambda: {"to": "a@example.org"}, {"user": "x", "admin": True})
+            return [(s["id"], s["name"]) for s in app.servers.list], send.call_args[0][-1]
+
+    def test_default_list_and_test_mail(self):
+        os.environ.pop("OMICS_CANVAS_AUTH", None)
+        for host, label, sid, name in (("THOR-cvmed", "", "thor", "THOR"), ("THOR-cvmed", "THOR", "thor", "THOR"),
+                                       ("CVMED-bordeaux", "", "bordeaux", "BORDEAUX"), ("lab1.example.org", "Lab-One", "lab1", "Lab-One")):
+            with self.subTest(host=host, label=label), tempfile.TemporaryDirectory() as folder:
+                servers, mail = self.listed(folder, host, label)
+                self.assertEqual(servers, [(sid, name)])
+                self.assertEqual(mail, "This is a test message from Omics Workbench ({}).".format(name))
+
+    def test_a_saved_list_stays(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "servers.json").write_text(json.dumps([{"id": "cvmed", "name": "CVMED", "host": "127.0.0.1"}]))
+            self.assertEqual(self.listed(folder, "CVMED-bordeaux", "")[0], [("cvmed", "CVMED")])
+
+
 class SignIn(unittest.TestCase):
     def test_calls_from_this_machine_are_not_signed_in(self):
         with tempfile.TemporaryDirectory() as folder:

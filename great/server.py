@@ -579,7 +579,7 @@ class GreatHandler(BaseHTTPRequestHandler):
 
     def refuse_delete(self, job, workspace):
         if self.identity.get("method") == "password":  # shared by many: deletes nothing
-            raise PermissionError("Sign in with your THOR account to delete an analysis")
+            raise PermissionError("Sign in with your {} account to delete an analysis".format(self.server.sign_in[1].server_label()))
         who = [job["account"]] if job.get("account") else []
         if workspace.get("kind") == "home" and workspace.get("name") not in who:
             who.append(workspace.get("name"))

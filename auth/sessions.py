@@ -17,6 +17,8 @@ the command line, one such header line (never the key):
 
     python3 auth/sessions.py internal-header hub [the auth state folder] | curl -s -H @- http://127.0.0.1:8893/hub/api/...
 
+It also has the name the pages and messages give this server (server_label).
+
 Standard library only (Python 3.8+): Genome Canvas and GREAT import it from ../auth.
 """
 
@@ -27,6 +29,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import stat
 import sys
@@ -67,6 +70,20 @@ CREATE TABLE IF NOT EXISTS log (
     time REAL NOT NULL, ip TEXT, user TEXT, method TEXT, ok INTEGER NOT NULL, detail TEXT);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+
+
+def host_label():
+    """This server's name made from its host name: the first part that is not "cvmed" (THOR-cvmed: THOR, CVMED-bordeaux:
+    BORDEAUX, lab1: LAB1)."""
+    host = socket.gethostname().split(".")[0]
+    parts = [part for part in host.split("-") if part and part.lower() != "cvmed"]
+    return (parts[0] if parts else host).upper()
+
+
+def server_label():
+    """What pages and messages call this server ("your THOR account"): VIZHUB_SERVER_LABEL (deploy/site.env, through the
+    units), else made from the host name. Escape it in HTML."""
+    return os.environ.get("VIZHUB_SERVER_LABEL", "").strip() or host_label()
 
 
 def token_hash(token):
@@ -244,7 +261,7 @@ class Store:
             if key not in DEFAULT_SETTINGS:
                 raise ValueError("Unknown setting {}".format(key))
             if key == "disabledAccounts":  # set_account_disabled has the checks, and ends the sessions
-                raise ValueError("Accounts are switched off one at a time, under THOR accounts")
+                raise ValueError("Accounts are switched off one at a time, under {} accounts".format(server_label()))
             if isinstance(DEFAULT_SETTINGS[key], list):
                 if isinstance(value, str):
                     value = [v for v in re.split(r"[\s,]+", value) if v]
@@ -263,8 +280,8 @@ class Store:
             if "admins" in clean:
                 blocked = set(clean["admins"] or [default_admin()]) & set(self.settings()["disabledAccounts"])
                 if blocked:
-                    raise ValueError("{} may not sign in: switch the account on under THOR accounts first".format(
-                        ", ".join(sorted(blocked))))
+                    raise ValueError("{} may not sign in: switch the account on under {} accounts first".format(
+                        ", ".join(sorted(blocked)), server_label()))
             for key, value in clean.items():
                 db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
         return self.settings()

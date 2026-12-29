@@ -158,10 +158,7 @@ def load_gate():
     folder = os.environ.get("OMICS_CANVAS_AUTH", "").strip()
     if not folder:
         return None
-    path = REPO / "auth" / "sessions.py"
-    spec = importlib.util.spec_from_file_location("omics_canvas_sessions", str(path))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = servers_module.load_sessions()
     return module.Gate(folder), module
 
 
@@ -448,7 +445,7 @@ class App:
         if route == "mail-test" and method == "POST":
             self.require_admin(who)
             jobs_module.send_mail(self.settings.get("mail"), self.servers, b.get("to"), "[Omics Workbench] test",
-                                  "This is a test message from Omics Workbench ({}).".format(self.jobs.public_url or "THOR"))
+                                  "This is a test message from Omics Workbench ({}).".format(self.jobs.public_url or servers_module.load_sessions().server_label()))
             return {"ok": True}
         if route == "browse":
             return self.browse(b if method == "POST" else {"path": query.get("path"), "files": query.get("files") == "1"}, who)

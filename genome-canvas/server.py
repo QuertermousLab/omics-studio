@@ -1656,7 +1656,7 @@ class GenomeCanvasHandler(BaseHTTPRequestHandler):
             return False
         if self.request_body_unread():
             self.discard_request_body()
-        self.send_api_error(403, "Sign in with your THOR account to {}".format(action))
+        self.send_api_error(403, "Sign in with your {} account to {}".format(SIGN_IN_MODULE.server_label(), action))
         return True
 
     # Whose something is (the owner's rule, 2026-12-22): a workspace is its Home's account's or its creator's; what is

@@ -72,7 +72,7 @@ uv venv --python python3.12 hub/venv && VIRTUAL_ENV=hub/venv uv pip install -r h
 loginctl enable-linger $USER && ./vizhubctl restart && ./vizhubctl status
 hub/venv/bin/python genome-canvas/tools/fetch_external_data.py --configure && ./vizhubctl restart canvas
 python3 great/tools/fetch_great_data.py && ./vizhubctl restart great
-sudo auth/install-pam-helper.sh     # THOR account passwords checked with PAM (else by a local SSH login)
+sudo auth/install-pam-helper.sh     # account passwords checked with PAM (else by a local SSH login)
 ```
 
 The last two lines download the public data of Genome Canvas's LocusCompare, LD and liftover (GTEx arteries,
@@ -91,6 +91,9 @@ It writes `deploy/site.env` (local; THOR's defaults are `deploy/site.env.example
 (from `gateway/apache.conf.in`), the units (from `deploy/systemd/*.in`) and the matching keys of `hub/config.json`.
 `./vizhubctl status` then prints the addresses and, with an SSH host, the port forwarding command for users
 (`ssh -N -L 8892:127.0.0.1:8892 <account>@<ssh host>`, then http://localhost:8892/) and the Mac app settings.
+The pages and messages call the server by its name ("your THOR account"), made from the host name: its first part other
+than `cvmed`, in capitals (`THOR-cvmed`: THOR, `CVMED-bordeaux`: BORDEAUX, the second deployment). Set `VIZHUB_SERVER_LABEL`
+(`--server-label`) for another one, then restart the services.
 Genome Canvas keeps its own `genome-canvas/genomecanvas.config.json` (data roots, references).
 
 ## Layout

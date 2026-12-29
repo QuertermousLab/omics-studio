@@ -14,10 +14,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+import sessions
+
 HELPER = "/usr/local/lib/omics-canvas/pam_check"
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
 DISABLED = "disabled on the admin page"
-NO_LOGIN = "login disabled on THOR"
+NO_LOGIN = "login disabled on {}".format(sessions.server_label())
 NO_LOGIN_SHELLS = ("nologin", "false")
 
 

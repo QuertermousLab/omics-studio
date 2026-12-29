@@ -78,6 +78,9 @@ const TYPE_LABEL: Record<string, string> = {
 
 const other = (k: Kind, path?: string) => `<a href="${PAGE[k].path}${path ? `?path=${encodeURIComponent(path)}#add` : ''}">${PAGE[k].name}</a>`;
 
+/** this server's name, put into the page by the hub (server.py page()); escaped: it goes into HTML */
+const SERVER = esc(document.documentElement.dataset.server);
+
 export function mountManager(root: HTMLElement, kind: Kind) {
   const P = PAGE[kind];
   let datasets: Dataset[] = [];
@@ -120,7 +123,7 @@ export function mountManager(root: HTMLElement, kind: Kind) {
         </form>
       </dialog>
       <section class="mgr__jobs" data-m-jobs-block hidden>
-        <div class="mgr__bar"><h2>Conversions</h2><span class="muted small">Run on THOR — you can close this page. At most 8 run at once (the rest queue); an interrupted one continues from its last finished step.</span>
+        <div class="mgr__bar"><h2>Conversions</h2><span class="muted small">Run on ${SERVER} — you can close this page. At most 8 run at once (the rest queue); an interrupted one continues from its last finished step.</span>
           <button type="button" class="btn btn--quiet btn--sm mgr__right" data-m-clear>Clear finished</button></div>
         <ul class="jobs" data-m-jobs></ul>
       </section>
@@ -606,7 +609,7 @@ export function mountManager(root: HTMLElement, kind: Kind) {
       action = `<form data-addform>${optionsForm(info)}
         ${out?.converted ? `<div class="notice small">Converted ${out.manifest?.finished ? fmtAgo(out.manifest.finished) : 'before'} into <span class="mono">${esc(out.path)}</span>; the source has not changed since.</div>` : ''}
         ${kind !== 'crispr' && (info.type === 'rds' || info.type === 'h5mu') ? `<div class="notice small">Multiome / scATAC / spatial ATAC objects with fragment files take long: building the accessibility tracks reads every fragment once
-        (roughly 1 h per 50–100 GB on THOR). The conversion runs on THOR, so you can close this page; if THOR or the hub restarts, it continues from the last finished step.</div>` : ''}
+        (roughly 1 h per 50–100 GB on ${SERVER}). The conversion runs on ${SERVER}, so you can close this page; if ${SERVER} or the hub restarts, it continues from the last finished step.</div>` : ''}
       <p class="small muted">${where}${out?.exists && !out.converted ? ' (an unfinished conversion there continues from its checkpoints; “Convert again” starts over)' : ''}.</p>
         ${out?.locked ? `<div class="notice small">${esc(out.locked)}.</div>` : ''}
         <div class="btns">${out?.converted ? `<button class="btn btn--primary" type="submit" name="reuse">Load the converted files</button>${out.mayReplace ? '<button class="btn btn--light" type="submit" name="reconvert">Convert again</button>' : ''}`
@@ -672,7 +675,7 @@ export function mountManager(root: HTMLElement, kind: Kind) {
     if (location.hash === '#shared' && !sharedFromHash) { sharedFromHash = true; openShared(kind, sharedOpts); }
     if (params.has('combine') || params.has('edit')) {
       const d = datasets.find((x) => x.id === params.get('edit'));
-      if (d && !d.mayEdit) toast(mayChange() ? 'Only who added this dataset, whose workspace this is or an administrator can edit it' : 'Sign in with your THOR account to edit a dataset');
+      if (d && !d.mayEdit) toast(mayChange() ? 'Only who added this dataset, whose workspace this is or an administrator can edit it' : `Sign in with your ${SERVER} account to edit a dataset`);
       else if (params.has('combine') || d) openCombine(d ?? null);
       params.delete('combine');
       params.delete('edit');

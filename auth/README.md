@@ -4,7 +4,8 @@ Omics Canvas asks everyone to sign in before any page, API or data file answers:
 account's own password, checked by the system as a login would) or an **access password** from the admin page, for
 people without an account. "Keep me signed in" lasts a year from the last use, in the same browser. JupyterLab
 (`/lab`) keeps its own sign-in; GREAT's programming interfaces (rGREAT, `greatStart.php`) stay open, and never read
-the server's files.
+the server's files. On another server the pages say its name instead of THOR (`VIZHUB_SERVER_LABEL` in `deploy/site.env`;
+empty: made from the host name, `sessions.server_label`).
 
 | Path | Role |
 | --- | --- |

@@ -13,10 +13,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_auth  # first: it names this server
 import rsa
 import server
 import sessions
-import test_auth
 import verify
 
 
@@ -290,7 +290,7 @@ class AccountTests(unittest.TestCase):
 class PageTests(unittest.TestCase):
     def test_the_card(self):
         page = (Path(server.WEB_DIR) / "admin.html").read_text(encoding="utf-8")
-        order = [page.index("<h2>{}</h2>".format(h)) for h in ("Access passwords", "THOR accounts", "Signed-in sessions")]
+        order = [page.index("<h2>{}</h2>".format(h)) for h in ("Access passwords", "__SERVER__ accounts", "Signed-in sessions")]
         self.assertEqual(order, sorted(order))
 
     @unittest.skipUnless(shutil.which("node"), "needs node")
@@ -299,7 +299,7 @@ class PageTests(unittest.TestCase):
         table = source[source.index("let accounts = "):source.index("async function switchAccount")]
         base = {"name": "", "uid": 1, "allowed": True, "disabled": False, "last": None, "sessions": 0}
         rows = [dict(base, user="aa", admin=True, login=False), dict(base, user="bb", admin=False, login=True)]
-        script = ("const nodes = {}; const $ = (s) => (nodes[s] ||= {value: ''}); const $$ = () => []; const document = {};"
+        script = ("const SERVER = 'THOR'; const nodes = {}; const $ = (s) => (nodes[s] ||= {value: ''}); const $$ = () => []; const document = {};"
                   "const esc = String, number = String, day = String;" + table +
                   "accounts = {accounts: JSON.parse(process.argv[1]), total: 2}; renderAccounts();"
                   "process.stdout.write(nodes['#ad-accounts'].innerHTML);")

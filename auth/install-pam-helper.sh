@@ -29,4 +29,6 @@ printf '# Omics Canvas sign-in: %s may run only the PAM password check as root, 
 visudo -cf "$rule" >/dev/null
 install -o root -g root -m 440 "$rule" /etc/sudoers.d/omics-canvas
 rm -f "$rule"
-echo "Installed: Omics Canvas now checks THOR passwords with PAM (for $account's auth server)."
+# the server's name as ./vizhubctl configure put it into the unit
+server="$(sed -n 's/^Environment=VIZHUB_SERVER_LABEL=//p' "$here/../deploy/generated/systemd/vizhub-auth.service" 2>/dev/null || true)"
+echo "Installed: Omics Canvas now checks ${server:-account} passwords with PAM (for $account's auth server)."

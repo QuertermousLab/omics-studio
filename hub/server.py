@@ -10,6 +10,7 @@ is converted by converters/convert.py in a background job (progress shown in the
 Run: venv/bin/python server.py   (the Apache gateway on :8892 proxies /hub/, /spatial/, /single-cell/, /crispr/ here)
 """
 import hashlib
+import importlib.util
 import json
 import os
 import posixpath
@@ -24,6 +25,7 @@ import time
 import urllib.request
 import uuid
 from collections import deque
+from html import escape
 from pathlib import Path
 from stat import S_ISREG
 from urllib.parse import quote
@@ -48,6 +50,18 @@ ROOTS = [dict(label=r['label'], path=os.path.normpath(r['path'])) for r in CONFI
 PYTHON = str(HERE / 'venv' / 'bin' / 'python')
 KIND_PATH = {'spatial': 'spatial', 'singlecell': 'single-cell', 'crispr': 'crispr'}
 KIND_NAME = {'spatial': 'Spatial viewer', 'singlecell': 'Single-cell viewer', 'crispr': 'Perturb viewer'}
+
+
+def _sessions():
+    """../auth/sessions.py: the sign-in (SIGN_IN, below) and the name of this server (server_label)."""
+    spec = importlib.util.spec_from_file_location('omics_canvas_sessions', str(VIZHUB / 'auth' / 'sessions.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+SIGN_IN_MODULE = _sessions()
+server_label = SIGN_IN_MODULE.server_label
 
 STATE.mkdir(parents=True, exist_ok=True)
 (STATE / 'jobs').mkdir(exist_ok=True)
@@ -75,7 +89,7 @@ interrupted = []
 for j in sorted(jobs.values(), key=lambda j: j['created']):  # cut off by a restart: resumed below from their checkpoints
     if j['status'] in ('queued', 'running') and j.get('cmd'):
         counted = j['status'] == 'queued' and str(j.get('message', '')).startswith('Interrupted')
-        j.update(status='queued', resumes=j.get('resumes', 0) + (0 if counted else 1), message='Resuming after a restart of the hub or THOR')
+        j.update(status='queued', resumes=j.get('resumes', 0) + (0 if counted else 1), message=f'Resuming after a restart of the hub or {server_label()}')
         interrupted.append(j['id'])
 
 
@@ -227,7 +241,7 @@ def may_delete_files(request: Request, d):
 
 def require_account(request: Request, action):
     if not may_change(request):
-        raise HTTPException(403, f'Sign in with your THOR account to {action}')
+        raise HTTPException(403, f'Sign in with your {server_label()} account to {action}')
 
 
 # ----------------------------------------------------------------- helpers
@@ -727,7 +741,8 @@ def run_job(jid):
         logf = open(STATE / 'jobs' / f'{jid}.log', 'a', buffering=1)  # appended: a resumed job keeps its earlier log
         if j.get('resumes'):
             logf.write(f'\n===== resumed after a restart ({time.strftime("%Y-%m-%d %H:%M")}) =====\n')
-        env = {**os.environ, 'PYTHONUNBUFFERED': '1', 'OMP_NUM_THREADS': '8', 'NUMBA_NUM_THREADS': '8'}
+        env = {**os.environ, 'PYTHONUNBUFFERED': '1', 'OMP_NUM_THREADS': '8', 'NUMBA_NUM_THREADS': '8',
+               'VIZHUB_SERVER_LABEL': server_label()}
         try:
             proc = subprocess.Popen(j['cmd'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
                                     cwd=str(HERE / 'converters'), env=env, start_new_session=True)
@@ -903,17 +918,10 @@ app = FastAPI(title='Omics Canvas', docs_url='/hub/api/docs', openapi_url='/hub/
 def _sign_in():
     """Omics Canvas sign-in (../auth/sessions.py) when OMICS_CANVAS_AUTH names its state folder (the lab server's unit)."""
     folder = os.environ.get('OMICS_CANVAS_AUTH', '').strip()
-    module_path = HERE.parent / 'auth' / 'sessions.py'
-    if not folder or not module_path.is_file():
-        return None, None
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('omics_canvas_sessions', str(module_path))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.Gate(folder, 'hub'), module
+    return SIGN_IN_MODULE.Gate(folder, 'hub') if folder else None
 
 
-SIGN_IN, SIGN_IN_MODULE = _sign_in()
+SIGN_IN = _sign_in()
 OPEN_PATHS = ('/hub/api/health',)
 
 
@@ -945,7 +953,7 @@ async def any_error(request: Request, exc: Exception):
 
 def page(name, **subst):
     html = (STATIC / name).read_text()
-    for k, v in subst.items():
+    for k, v in dict(subst, SERVER=escape(server_label())).items():
         html = html.replace(f'__{k}__', v)
     return HTMLResponse(html, headers={'cache-control': 'no-cache'})
 
@@ -1078,7 +1086,7 @@ def browse(path: str = '', hidden: bool = False):
 
 def convert_refused(request, who):
     """Why this person cannot convert a file whose output folder exists."""
-    return 'Sign in with your THOR account to convert this file again: it would replace its earlier conversion' if not may_change(request) \
+    return f'Sign in with your {server_label()} account to convert this file again: it would replace its earlier conversion' if not may_change(request) \
         else only(who, 'convert this file again')
 
 
@@ -1806,7 +1814,7 @@ async def add_report(id_: str, request: Request):
         entry = reports.setdefault(d['root'], {})
         link = next((r for r in entry.get('add') or [] if r['path'] == str(p)), None)
         if link and not may_edit_report(request, d, ws, link):
-            raise HTTPException(403, 'This report is linked already; ' + ('sign in with your THOR account to rename it' if not may_change(request)
+            raise HTTPException(403, 'This report is linked already; ' + (f'sign in with your {server_label()} account to rename it' if not may_change(request)
                                                                          else report_refused(link, 'rename it')))
         account = link.get('account') if link else account_of(request)
         entry['add'] = [r for r in entry.get('add') or [] if r['path'] != str(p)] + [

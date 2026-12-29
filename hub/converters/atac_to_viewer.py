@@ -8,6 +8,7 @@ format, documented there) to what Seurat/Signac and MuData objects carry:
 """
 import gzip
 import json
+import os
 import pickle
 import re
 import subprocess
@@ -177,7 +178,7 @@ def build(ds: Path, fragments, *, annotation=None, gtf=None, assembly='', peaks=
         notice(f'Resuming the accessibility tracks: {len(results)} of {len(chroms)} chromosomes were already done.')
     if hours >= 0.5:
         notice(f'Long step: the accessibility tracks read {size / 1e9:.0f} GB of fragments, roughly '
-               f'{hours:.1f} h. Each finished chromosome is saved: if THOR or the hub restarts, the conversion '
+               f'{hours:.1f} h. Each finished chromosome is saved: if {os.environ.get("VIZHUB_SERVER_LABEL") or "the server"} or the hub restarts, the conversion '
                f'continues from there by itself. You can close this page meanwhile.')
     progress(lo, f'Reading {len(fragments)} fragment file(s), {size / 1e9:.0f} GB, {len(todo)} of {len(chroms)} chromosomes to do')
     with ProcessPoolExecutor(max_workers=workers) as ex:

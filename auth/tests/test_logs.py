@@ -1,13 +1,17 @@
 """Admin → Logs: what is listed and what clearing removes (a temporary copy of the checkout's layout)."""
 
 import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-import logs
-import sessions
+# the texts name this server: not the machine the tests run on
+os.environ["VIZHUB_SERVER_LABEL"] = "THOR"
+
+import logs  # noqa: E402
+import sessions  # noqa: E402
 
 
 def stamp(t):

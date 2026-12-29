@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 HUB = Path(__file__).resolve().parents[1]
+os.environ['VIZHUB_SERVER_LABEL'] = 'THOR'  # the texts name this server: not the machine the tests run on
 try:
     import fastapi  # noqa: F401
     HAVE_FASTAPI = True
@@ -64,6 +65,8 @@ class ServerTest(unittest.TestCase):
         for f in (HUB / 'converters').iterdir():
             if f.is_file():
                 shutil.copy(f, self.root / 'hub' / 'converters' / f.name)
+        (self.root / 'auth').mkdir()
+        shutil.copy(HUB.parent / 'auth' / 'sessions.py', self.root / 'auth' / 'sessions.py')
         self.data = self.root / 'data'
         self.data.mkdir()
         (self.root / 'hub' / 'config.json').write_text(json.dumps(dict(

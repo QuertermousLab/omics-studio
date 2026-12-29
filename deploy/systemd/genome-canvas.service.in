@@ -13,6 +13,8 @@ RestartSec=3
 # the checkout stays go-w (AGENTS.md): files the service writes must not be group-writable
 UMask=0022
 Environment=PYTHONUNBUFFERED=1
+# this server's name on the pages and in messages (deploy/site.env; empty there = made from the host name)
+Environment=VIZHUB_SERVER_LABEL=@VIZHUB_SERVER_LABEL@
 # Omics Canvas sign-in (VIZHUB_SIGN_IN in deploy/site.env): the sessions it checks; empty = no sign-in
 Environment=OMICS_CANVAS_AUTH=@VIZHUB_AUTH_STATE@
 Environment=GENOME_CANVAS_REFERENCE_DIR=%h/.cache/genome-canvas/references

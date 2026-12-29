@@ -792,6 +792,8 @@ class InterfaceTests(unittest.TestCase):
 
 
 AUTH = Path(__file__).resolve().parents[2] / "auth" / "sessions.py"
+# the texts name this server: not the machine the tests run on
+os.environ["VIZHUB_SERVER_LABEL"] = "THOR"
 CANVAS = Path(__file__).resolve().parents[2] / "genome-canvas" / "server.py"
 
 
@@ -946,6 +948,8 @@ class SignInTests(InterfaceTests):
         status, answer, kept = delete(self.guest)
         self.assertEqual((status, answer["error"], kept), (403, "Sign in with your THOR account to delete an analysis", True))
         self.httpd.great.update_settings({"minIntervalSeconds": 0, "maxJobsPerHour": 0})
+        with mock.patch.dict(os.environ, {"VIZHUB_SERVER_LABEL": "BORDEAUX"}):
+            self.assertEqual(delete(self.guest)[1]["error"], "Sign in with your BORDEAUX account to delete an analysis")
         gateway = {"X-Forwarded-For": "10.0.0.8"}
         carol.update(gateway)
         bob = dict(gateway, Cookie="{}={}".format(self.module.COOKIE, gate.store.create_session("bob", "account", True)))

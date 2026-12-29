@@ -20,18 +20,22 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'auth'))
+import sessions  # noqa: E402  (host_label)
+
 SITE = ROOT / 'deploy' / 'site.env'
 EXAMPLE = ROOT / 'deploy' / 'site.env.example'
 UNITS = ['vizhub-hub.service', 'genome-canvas.service', 'vizhub-great.service', 'vizhub-auth.service', 'vizhub-workbench.service',
          'vizhub-alphagenome.service', 'vizhub-gateway.service']
 GENERATED = ROOT / 'deploy' / 'generated' / 'systemd'
 
-# (key, option, question) in the order they are asked
+# (key, option, question) in the order they are asked; {server}: this server's name
 SETTINGS = [
     ('VIZHUB_LISTEN', 'listen', 'IP the gateway listens on (0.0.0.0 = all interfaces, 127.0.0.1 = only through port forwarding)'),
     ('VIZHUB_PORT', 'port', 'Gateway port'),
     ('VIZHUB_PUBLIC_URL', 'public-url', 'Address people open in the browser (behind port forwarding e.g. http://localhost:<port>)'),
     ('VIZHUB_SERVER_NAME', 'server-name', 'Server name (host name or IP)'),
+    ('VIZHUB_SERVER_LABEL', 'server-label', 'What the pages call this server, e.g. LAB1 (empty: made from the host name)'),
     ('VIZHUB_HUB_PORT', 'hub-port', 'Hub backend port (127.0.0.1)'),
     ('VIZHUB_CANVAS_PORT', 'canvas-port', 'Genome Canvas port (127.0.0.1)'),
     ('VIZHUB_GREAT_PORT', 'great-port', 'GREAT port (127.0.0.1)'),
@@ -43,7 +47,7 @@ SETTINGS = [
     ('VIZHUB_ALPHAGENOME_NAME', 'alphagenome-name', "The GPU server's name on the page"),
     ('VIZHUB_ALPHAGENOME_REMOTE_PORT', 'alphagenome-remote-port', "AlphaGenome's proxy port on the GPU server"),
     ('VIZHUB_ALPHAGENOME_IDLE_MINUTES', 'alphagenome-idle-minutes', 'Stop AlphaGenome after this many minutes without use (0: never)'),
-    ('VIZHUB_SIGN_IN', 'sign-in', 'Ask everyone to sign in (THOR account or access password): on / off'),
+    ('VIZHUB_SIGN_IN', 'sign-in', 'Ask everyone to sign in ({server} account or access password): on / off'),
     ('VIZHUB_JUPYTER_PORT', 'jupyter-port', 'JupyterLab port behind the gateway (empty: none)'),
     ('VIZHUB_JUPYTER_BIN', 'jupyter-bin', 'JupyterLab executable'),
     ('VIZHUB_SSH_HOST', 'ssh-host', 'SSH host for port forwarding from outside (empty: none)'),
@@ -88,11 +92,18 @@ def valid(key, value):
         return value == '' or bool(re.fullmatch(r'[A-Za-z0-9._-]+@[A-Za-z0-9.:_-]+', value))
     if key == 'VIZHUB_SIGN_IN':
         return value in ('on', 'off')
+    if key == 'VIZHUB_SERVER_LABEL':  # it goes into site.env (which vizhubctl sources), the units and the pages
+        return value == '' or bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}', value))
     if key == 'VIZHUB_LISTEN':
         return bool(re.fullmatch(r'[0-9.]+|\[?[0-9a-fA-F:]+\]?|\*', value))
     if key == 'VIZHUB_PUBLIC_URL':
         return bool(re.match(r'^https?://[^/\s]+$', value.rstrip('/')))
     return True
+
+
+def server_label(values):
+    """The setting, else made from the host name (never another server's)."""
+    return values.get('VIZHUB_SERVER_LABEL') or sessions.host_label()
 
 
 def render(template, values, out):
@@ -141,7 +152,7 @@ def update_hub_config(values):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for key, option, question in SETTINGS:
-        ap.add_argument(f'--{option}', dest=key, help=question)
+        ap.add_argument(f'--{option}', dest=key, help=question.format(server=sessions.host_label()))
     ap.add_argument('--no-jupyter', action='store_true', help='no JupyterLab behind the gateway')
     ap.add_argument('--yes', '-y', action='store_true', help='do not ask; keep the current values for what is not given')
     a = ap.parse_args()
@@ -158,7 +169,7 @@ def main():
     for key, option, question in SETTINGS:
         if ask and getattr(a, key) is None and not (a.no_jupyter and key == 'VIZHUB_JUPYTER_PORT'):
             while True:
-                answer = input(f'{question}\n  [{values.get(key, "")}] ').strip()
+                answer = input(f'{question.format(server=server_label(values))}\n  [{values.get(key, "")}] ').strip()
                 value = values.get(key, '') if answer == '' else ('' if answer == '-' else answer)
                 if valid(key, value):
                     values[key] = value
@@ -173,8 +184,12 @@ def main():
     if len(set(used)) != len(used):
         raise SystemExit(f'the gateway, hub, Genome Canvas, GREAT, sign-in, Workbench, AlphaGenome and JupyterLab need different ports: {", ".join(used)}')
 
+    label = server_label(values)
+    if not label or not valid('VIZHUB_SERVER_LABEL', label):
+        raise SystemExit(f'The host name gives no usable name for this server ({label!r}): set one with --server-label')
+
     write_env(values)
-    context = dict(values, VIZHUB_DIR=str(ROOT), VIZHUB_USER=getpass.getuser(),
+    context = dict(values, VIZHUB_SERVER_LABEL=label, VIZHUB_DIR=str(ROOT), VIZHUB_USER=getpass.getuser(),
                    VIZHUB_AUTH_STATE=str(ROOT / 'state' / 'auth') if values['VIZHUB_SIGN_IN'] == 'on' else '')
     # Apache when it is installed, else the Python gateway with the same routes (gateway/gateway.py)
     if values['VIZHUB_GATEWAY'] == 'python' or (values['VIZHUB_GATEWAY'] == 'auto' and not Path(values['VIZHUB_APACHE_BIN']).exists()):

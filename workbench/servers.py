@@ -11,6 +11,7 @@ Everyone signed in reads the summary (the analysis pages show it to choose a ser
 processes) are for administrators. Standard library only.
 """
 
+import importlib.util
 import json
 import threading
 import time
@@ -20,13 +21,22 @@ from pathlib import Path
 
 import remote
 
+
+def load_sessions():
+    """../auth/sessions.py: the sign-in, and the name of this server."""
+    path = Path(__file__).resolve().parents[1] / "auth" / "sessions.py"
+    spec = importlib.util.spec_from_file_location("omics_canvas_sessions", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def default_servers():
     """Until Admin → Servers sets the list (state/workbench/servers.json): this machine, in the service's account."""
     import getpass
-    import socket
-    name = socket.gethostname().split(".")[0].split("-")[0] or "this server"
-    return [{"id": name.lower(), "name": name.upper(), "host": "127.0.0.1", "port": 22, "user": getpass.getuser()}]
-
+    sessions = load_sessions()
+    # the id stays the host's when VIZHUB_SERVER_LABEL changes: the job records name it
+    return [{"id": sessions.host_label().lower(), "name": sessions.server_label(), "host": "127.0.0.1", "port": 22, "user": getpass.getuser()}]
 
 
 COLLECTOR = r'''

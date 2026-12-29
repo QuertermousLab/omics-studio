@@ -18,10 +18,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import rsa
-import server
-import sessions
-import verify
+# the texts name this server: not the machine the tests run on
+os.environ["VIZHUB_SERVER_LABEL"] = "THOR"
+
+import rsa  # noqa: E402
+import server  # noqa: E402
+import sessions  # noqa: E402
+import verify  # noqa: E402
 
 APP = Path(__file__).resolve().parent.parent
 KEY = rsa.KeyPair(1024)  # smaller and faster for tests; the server uses 2048

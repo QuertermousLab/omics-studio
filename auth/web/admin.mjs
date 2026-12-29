@@ -6,6 +6,7 @@ import { initServers } from "./admin-servers.mjs";
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const SERVER = document.documentElement.dataset.server;  // this server's name, put in by the auth server; esc() it in HTML
 const when = (seconds) => (seconds ? new Date(seconds * 1000).toLocaleString() : "–");
 const day = (seconds) => (seconds ? new Date(seconds * 1000).toLocaleDateString() : "never");
 // YYYY-MM-DD in local time (the server stores an expiry as 23:59:59 local time of that day; toISOString is UTC)
@@ -34,21 +35,21 @@ function browser(agent) {
 // ---------------------------------------------------------------- sign-in
 
 const SIGNIN_HELP = {
-  admins: ["Administrators (THOR accounts)", "they see this page and GREAT's admin settings"],
+  admins: [`Administrators (${SERVER} accounts)`, "they see this page and GREAT's admin settings"],
   rememberDays: ["Keep me signed in (days)", "counted from the last use"],
   idleHours: ["Without “keep me signed in”: idle limit (hours)", "also ends when the browser closes"],
   lockoutAttempts: ["Failed sign-ins before a lockout", "per address and per account"],
   lockoutMinutes: ["Lockout window and length (minutes)", ""],
   minUid: ["Lowest account uid that may sign in", "system accounts are below 1000"],
-  allowedAccounts: ["Allowed list: only these THOR accounts", "normally empty: use the switches under THOR accounts. If filled in, no other account can sign in"],
+  allowedAccounts: [`Allowed list: only these ${SERVER} accounts`, `normally empty: use the switches under ${SERVER} accounts. If filled in, no other account can sign in`],
 };
 
 async function loadSignin() {
   const data = await call("/admin/api/overview");
   $("#ad-me").textContent = `Signed in as ${data.me.user}`;
   $("#ad-method").innerHTML = data.verifier === "pam"
-    ? "THOR passwords are checked with PAM (the root-owned helper <code>/usr/local/lib/omics-canvas/pam_check</code>)."
-    : "THOR passwords are checked by a local SSH login. For PAM, run once on THOR: <code>sudo auth/install-pam-helper.sh</code> (see auth/README.md).";
+    ? `${esc(SERVER)} passwords are checked with PAM (the root-owned helper <code>/usr/local/lib/omics-canvas/pam_check</code>).`
+    : `${esc(SERVER)} passwords are checked by a local SSH login. For PAM, run once on ${esc(SERVER)}: <code>sudo auth/install-pam-helper.sh</code> (see auth/README.md).`;
   renderPasswords(data.passwords);
   renderSessions(data.sessions, data.me.session);
   renderLog(data.log);
@@ -89,11 +90,11 @@ function renderAccounts() {
   const focused = document.activeElement?.dataset?.account;
   $("#ad-accounts").innerHTML = `<thead><tr>${head("user", "Account", "ascending")}${head("last", "Last sign-in", "descending")}<th class="num">Signed in now</th><th>May sign in</th></tr></thead><tbody>
     ${shown.map((a) => `<tr${group(a) ? ' class="ad-dim"' : ""}><td><b>${esc(a.user)}</b> <span class="ad-muted">${esc(a.name)}</span>${a.admin ? tag("administrator", "admin") : ""}${a.disabled ? tag("switched off", "disabled") : ""}
-      ${a.allowed ? "" : tag("not on the allowed list")}${a.login ? "" : tag("login disabled on THOR", "tag", "Its login shell is nologin or false")}${a.missing ? tag("no longer on THOR") : ""}</td>
+      ${a.allowed ? "" : tag("not on the allowed list")}${a.login ? "" : tag(`login disabled on ${esc(SERVER)}`, "tag", "Its login shell is nologin or false")}${a.missing ? tag(`no longer on ${esc(SERVER)}`) : ""}</td>
       <td>${a.last ? `${day(a.last)} <span class="ad-time">${new Date(a.last * 1000).toLocaleTimeString()}</span>` : '<span class="ad-muted">never</span>'}</td><td class="num">${a.sessions || ""}</td>
       <td><input type="checkbox" role="switch" class="ad-switch" data-account="${esc(a.user)}" aria-label="${esc(a.user)} may sign in" ${a.login && a.allowed && !a.disabled ? "checked" : ""}
-        ${!a.login ? 'disabled title="Login disabled on THOR (its login shell is nologin or false): it cannot sign in here until THOR lets it log in again"' : !a.allowed ? 'disabled title="Not on the allowed list (Settings)"' : a.admin ? 'disabled title="An administrator: take the account off the administrators (Settings) first"' : ""}></td></tr>`).join("")
-      || `<tr><td colspan="4" class="ad-muted">${text ? "No account matches the filter." : "THOR lists no accounts."}</td></tr>`}</tbody>`;
+        ${!a.login ? `disabled title="Login disabled on ${esc(SERVER)} (its login shell is nologin or false): it cannot sign in here until ${esc(SERVER)} lets it log in again"` : !a.allowed ? 'disabled title="Not on the allowed list (Settings)"' : a.admin ? 'disabled title="An administrator: take the account off the administrators (Settings) first"' : ""}></td></tr>`).join("")
+      || `<tr><td colspan="4" class="ad-muted">${text ? "No account matches the filter." : `${esc(SERVER)} lists no accounts.`}</td></tr>`}</tbody>`;
   for (const button of $$("#ad-accounts [data-sort]")) button.addEventListener("click", () => {
     accountsBy = button.dataset.sort;
     renderAccounts();
@@ -140,7 +141,7 @@ function renderPasswords(passwords) {
 function renderSessions(sessions, own) {
   $("#ad-sessions").innerHTML = `<thead><tr><th>Who</th><th>How</th><th>From</th><th>Browser</th><th>Signed in</th><th>Last used</th><th>Until</th><th></th></tr></thead><tbody>
     ${sessions.map((s) => `<tr><td><b>${esc(s.user)}</b>${s.id === own ? " <small>(you)</small>" : ""}</td>
-      <td>${s.method === "password" ? `access password${s.password_label ? ` · ${esc(s.password_label)}` : ""}` : "THOR account"}${s.remember ? " · kept" : ""}</td>
+      <td>${s.method === "password" ? `access password${s.password_label ? ` · ${esc(s.password_label)}` : ""}` : `${esc(SERVER)} account`}${s.remember ? " · kept" : ""}</td>
       <td>${esc(s.ip)}</td><td>${esc(browser(s.agent))}</td><td>${when(s.created)}</td><td>${when(s.last_seen)}</td><td>${day(s.expires)}</td>
       <td>${s.id === own ? "" : `<button class="quiet-button small ad-danger" data-session="${s.id}">Sign out</button>`}</td></tr>`).join("")}</tbody>`;
   for (const button of $$("[data-session]")) button.addEventListener("click", () =>
@@ -149,7 +150,7 @@ function renderSessions(sessions, own) {
 
 function renderLog(log) {
   $("#ad-log").innerHTML = `<thead><tr><th>Time</th><th>From</th><th>Who</th><th>How</th><th>Result</th></tr></thead><tbody>
-    ${log.map((l) => `<tr><td>${when(l.time)}</td><td>${esc(l.ip)}</td><td>${esc(l.user || "–")}</td><td>${l.method === "password" ? "access password" : "THOR account"}</td>
+    ${log.map((l) => `<tr><td>${when(l.time)}</td><td>${esc(l.ip)}</td><td>${esc(l.user || "–")}</td><td>${l.method === "password" ? "access password" : `${esc(SERVER)} account`}</td>
       <td>${l.ok ? '<span class="ad-state active">signed in</span>' : `<span class="ad-state failed">failed</span> <small>${esc(l.detail)}</small>`}</td></tr>`).join("")}</tbody>`;
 }
 
@@ -275,7 +276,7 @@ async function loadLogs() {
 function renderLogs(logs) {
   $("#lg-table").innerHTML = `<thead><tr><th>Log</th><th>Where</th><th class="num">Size</th><th class="num">Entries</th><th>Since</th><th></th></tr></thead><tbody>
     ${logs.map((l) => `<tr data-id="${esc(l.id)}"><td><b>${esc(l.name)}</b><div class="ad-muted">${esc(l.detail)}</div>
-      ${l.command ? `<div class="ad-muted">On THOR: <code>${esc(l.command)}</code></div>` : ""}</td>
+      ${l.command ? `<div class="ad-muted">On ${esc(SERVER)}: <code>${esc(l.command)}</code></div>` : ""}</td>
       <td><code>${esc(l.path)}</code></td><td class="num">${size(l.size)}</td><td class="num">${l.entries === undefined ? "" : number(l.entries)}</td>
       <td>${l.oldest ? day(l.oldest) : "–"}</td>
       <td>${(l.actions || []).map((a) => `<button class="quiet-button small${a.startsWith("keep") ? "" : " ad-danger"}" data-action="${a}">${ACTIONS[a]}</button>`).join("")}</td></tr>`).join("")}</tbody>`;

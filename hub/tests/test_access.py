@@ -88,8 +88,6 @@ def genome_canvas(root):
 class AccessTest(unittest.TestCase):
     def setUp(self):
         base.ServerTest.setUp(self)
-        (self.root / 'auth').mkdir()
-        shutil.copy(AUTH, self.root / 'auth' / 'sessions.py')
         with mock.patch.dict(os.environ, {'OMICS_CANVAS_AUTH': str(self.root / 'state' / 'auth')}):
             self.s = base.ServerTest.load(self)
         store = self.s.SIGN_IN.store
@@ -117,6 +115,30 @@ class AccessTest(unittest.TestCase):
         else:
             headers.update({'X-Forwarded-For': '10.0.0.8', 'Cookie': f'{self.s.SIGN_IN_MODULE.COOKIE}={self.tokens[who]}'})
         return call(self.s.app, method, path, headers, body)
+
+    # ---- the name of this server (auth/sessions.py server_label)
+
+    def test_pages_and_refusals_name_this_server(self):
+        (self.root / 'hub' / 'static').mkdir()
+        for name in ('hub', 'viewer', 'crispr'):  # the build keeps the placeholder
+            shutil.copy(HUB / 'web' / 'pages' / f'{name}.html', self.root / 'hub' / 'static')
+        refusal = lambda: self.ask('guest', 'DELETE', f'/hub/api/datasets/{self.converted()[0]["id"]}?files=1')
+        for name in ('THOR', 'BORDEAUX'):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {'VIZHUB_SERVER_LABEL': name}):
+                home = self.ask('guest', 'GET', '/')[1].decode()
+                self.assertIn(f"The lab's genomics tools on {name}: <b>", home)
+                viewers = [self.ask('guest', 'GET', path)[1].decode() for path in ('/spatial/', '/crispr/')]
+                for page in viewers:
+                    self.assertIn(f'<html lang="en" data-server="{name}">', page)
+                self.refused(refusal(), f'Sign in with your {name} account to delete files')
+                for page in (home, *viewers):
+                    self.assertNotIn('__SERVER__', page)
+                    self.assertEqual('THOR' in page, name == 'THOR')
+        with mock.patch.dict(os.environ, {'VIZHUB_SERVER_LABEL': '"><script>x'}):
+            for path in ('/', '/spatial/'):
+                page = self.ask('guest', 'GET', path)[1].decode()
+                self.assertIn('&quot;&gt;&lt;script&gt;x', page)
+                self.assertNotIn('"><script>x', page)
 
     # ---- calls from this machine that did not come through the gateway
 

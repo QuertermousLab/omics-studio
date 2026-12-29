@@ -13,6 +13,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import sessions
+
 REPO = Path(__file__).resolve().parents[1]
 DAY = 86400
 STAMP = re.compile(rb"\[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})\]")
@@ -82,9 +84,10 @@ class Logs:
 
     @staticmethod
     def journal():
+        server = sessions.server_label()
         item = {"id": "journal", "name": "System journal", "path": "/var/log/journal (systemd)",
-                "detail": "The services' own messages (and everything else on THOR); systemd keeps it within its size "
-                          "limit. It belongs to root: clear it on THOR with the command below.",
+                "detail": "The services' own messages (and everything else on {}); systemd keeps it within its size "
+                          "limit. It belongs to root: clear it on {} with the command below.".format(server, server),
                 "command": "sudo journalctl --vacuum-time=14d", "actions": []}
         try:
             out = subprocess.run(["journalctl", "--user", "--disk-usage"], capture_output=True, text=True, timeout=20).stdout

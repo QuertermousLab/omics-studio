@@ -15,9 +15,11 @@ Routes: /auth/login (page), /auth/api/key, /auth/api/login, /auth/api/logout, /a
 import argparse
 import base64
 import hashlib
+import html
 import json
 import re
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -141,6 +143,13 @@ class AuthHandler(BaseHTTPRequestHandler):
                 WORKSPACE_COOKIE, home_workspace_id(home), path)
         return "{}=; Path={}; HttpOnly; SameSite=Lax; Max-Age=0".format(WORKSPACE_COOKIE, path)
 
+    def send_page(self, name):
+        """A page of web/ with this server's names in it: __SERVER__ (THOR), __HOST__ (for the mail example)."""
+        page = (WEB_DIR / name).read_text(encoding="utf-8")
+        for key, value in (("__SERVER__", sessions.server_label()), ("__HOST__", self.server.host_name)):
+            page = page.replace(key, html.escape(value))
+        self.send_body(page, "text/html; charset=utf-8")
+
     def send_json(self, payload, status=200, headers=None):
         self.send_body(json.dumps(payload, separators=(",", ":")), "application/json; charset=utf-8", status, headers)
 
@@ -199,7 +208,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                 if record:
                     self.send_redirect(target)
                 else:
-                    self.send_body((WEB_DIR / "login.html").read_text(encoding="utf-8"), "text/html; charset=utf-8")
+                    self.send_page("login.html")
             elif path == "/auth/api/health":
                 self.send_json({"ok": True})
             elif path == "/auth/api/key" and method == "GET":
@@ -308,7 +317,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                                   "system-ui;margin:40px'><p>Only administrators can open the admin page. "
                                   "<a href='/'>Back to Omics Canvas</a></p>", "text/html; charset=utf-8", 403)
         if path in ("/admin", "/admin/") and method == "GET":
-            return self.send_body((WEB_DIR / "admin.html").read_text(encoding="utf-8"), "text/html; charset=utf-8")
+            return self.send_page("admin.html")
         route = path[len("/admin/api/"):] if path.startswith("/admin/api/") else None
         own = sessions.token_hash(token)[:16]
         if route == "overview" and method == "GET":
@@ -341,8 +350,8 @@ class AuthHandler(BaseHTTPRequestHandler):
                            or user not in settings["disabledAccounts"]):
                 raise ValueError("This account cannot be changed: {}".format(reason))
             ended = self.store.set_account_disabled(user, disabled)
-            sys.stderr.write("admin {}: switched THOR account {} {} ({} sessions ended)\n".format(
-                record["user"], user, "off" if disabled else "on", ended))
+            sys.stderr.write("admin {}: switched {} account {} {} ({} sessions ended)\n".format(
+                record["user"], sessions.server_label(), user, "off" if disabled else "on", ended))
             self.send_json({"user": user, "disabled": disabled, "ended": ended})
         elif route == "passwords" and method == "POST":
             payload = self.read_json()
@@ -400,6 +409,7 @@ class AuthServer(ThreadingHTTPServer):
         self.logs = logs_module.Logs(store)
         self.canvas_path = "/" + canvas_path.strip("/") + "/" if canvas_path.strip("/") else "/"
         self.home_root = Path(home_root)
+        self.host_name = socket.getfqdn()
         self.key = rsa.KeyPair()
         self.nonces = {}
         self.nonce_lock = threading.Lock()
@@ -460,7 +470,7 @@ def main():
     ap.add_argument("--port", type=int, default=8895)
     ap.add_argument("--state", default=str(APP_DIR.parent / "state" / "auth"), help="sessions and settings (default ../state/auth)")
     ap.add_argument("--canvas-path", default="/genome-canvas/", help="where Genome Canvas is published (its workspace cookie)")
-    ap.add_argument("--home-root", default="/home", help="Genome Canvas's homeRoot: THOR accounts open in their Home workspace")
+    ap.add_argument("--home-root", default="/home", help="Genome Canvas's homeRoot: {} accounts open in their Home workspace".format(sessions.server_label()))
     a = ap.parse_args()
     store = sessions.Store(a.state)
     server = AuthServer((a.host, a.port), store, a.canvas_path, a.home_root)

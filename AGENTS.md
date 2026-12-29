@@ -18,6 +18,10 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
   `gateway/apache.conf.in` and `deploy/systemd/*.in`, never the generated `gateway/apache.conf` or
   `deploy/generated/`; `./vizhubctl configure --yes` regenerates, `./vizhubctl install` relinks the units. `state/`, `hub/venv/`, `hub/static/`, `hub/config.json` and Genome Canvas's
   `genomecanvas.config.json` / `.genomecanvas/` are local and never committed.
+- BORDEAUX (`CVMED-bordeaux`) is a second deployment with its own `deploy/site.env`. Never write a server's name into a
+  visible text: `auth/sessions.py` `server_label()` gives it (`VIZHUB_SERVER_LABEL`, empty: made from the host name by
+  `host_label()`; `./vizhubctl configure` puts it into the units), pages have `__SERVER__` where the hub and the auth server
+  serve them, scripts read `<html data-server>` and escape it. `auth/tests/test_server_label.py` finds names written out.
 - `hub/server.py` (FastAPI, 127.0.0.1:8893): the home page (served at the gateway's `/`; `/hub/` redirects there, the API
   and assets stay under `/hub/api/`, `/hub/static/`), viewer pages, API, conversion queue. Every module has a top-level
   address beside the others (`/genome-canvas/`, `/great/`, `/spatial/`, `/single-cell/`, `/crispr/`); add new ones the same way.
