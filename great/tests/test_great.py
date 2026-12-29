@@ -1,17 +1,24 @@
 import contextlib
 import gzip
+import hashlib
 import http.client
 import http.server
 import io
 import json
 import math
+import os
 import re
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.request
 import zipfile
 from pathlib import Path
+from unittest import mock
 from urllib.parse import quote
 
 import great
@@ -478,11 +485,19 @@ class FakeCanvas(http.server.BaseHTTPRequestHandler):
 
     workspaces = [{"id": ALICE, "name": "alice", "kind": "home"}]
     listed = 0  # requests for the workspace list
+    signatures = []  # (path, X-Omics-Internal) of every request
 
     def log_message(self, *args):
         pass
 
     def do_GET(self):
+        FakeCanvas.signatures.append((self.path, self.headers.get("X-Omics-Internal")))
+        if self.path == "/data/moved":
+            self.send_response(302)
+            self.send_header("Location", "/data/{}/root1/peaks/a.bed".format(ALICE))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/api/workspaces":
             FakeCanvas.listed += 1
             body = json.dumps({"workspaces": FakeCanvas.workspaces}).encode()
@@ -502,6 +517,7 @@ class InterfaceTests(unittest.TestCase):
 
     def setUp(self):
         FakeCanvas.workspaces, FakeCanvas.listed = [{"id": ALICE, "name": "alice", "kind": "home"}], 0
+        FakeCanvas.signatures = []
         self.temporary = tempfile.TemporaryDirectory()
         root = Path(self.temporary.name)
         self.canvas_httpd =http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeCanvas)
@@ -776,6 +792,29 @@ class InterfaceTests(unittest.TestCase):
 
 
 AUTH = Path(__file__).resolve().parents[2] / "auth" / "sessions.py"
+CANVAS = Path(__file__).resolve().parents[2] / "genome-canvas" / "server.py"
+
+
+@contextlib.contextmanager
+def genome_canvas(root):
+    """A real Genome Canvas in a process of its own, with the sign-in of <root>/auth-state: its address."""
+    ready = Path(root) / "canvas.json"
+    (Path(root) / "tracks").mkdir()
+    process = subprocess.Popen(
+        [sys.executable, "-B", str(CANVAS), "--host", "127.0.0.1", "--port", "0", "--ready-file", str(ready)],
+        env=dict(os.environ, OMICS_CANVAS_AUTH=str(Path(root) / "auth-state"), GENOME_CANVAS_LOCAL_MODE="",
+                 GENOME_CANVAS_STATE_DIR=str(Path(root) / "canvas-state"), GENOME_DATA_ROOTS=str(Path(root) / "tracks")),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 30
+        while not ready.exists():
+            if process.poll() is not None or time.time() > deadline:
+                raise RuntimeError("Genome Canvas did not start")
+            time.sleep(0.05)
+        yield "http://127.0.0.1:{}".format(json.loads(ready.read_text())["port"])
+    finally:
+        process.kill()
+        process.wait()
 
 
 @unittest.skipUnless(AUTH.is_file(), "needs ../auth (the Omics Canvas repository)")
@@ -788,9 +827,10 @@ class SignInTests(InterfaceTests):
         spec = importlib.util.spec_from_file_location("omics_canvas_sessions", str(AUTH))
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
-        gate = self.module.Gate(Path(self.temporary.name) / "auth")
+        gate = self.module.Gate(Path(self.temporary.name) / "auth", "great")
         gate.store.update_settings({"admins": ["alice"]})
         self.httpd.sign_in = (gate, self.module)
+        self.httpd.canvas.gate = gate
         self.alice = {"Cookie": "{}={}".format(self.module.COOKIE, gate.store.create_session("alice", "account", True)),
                       "X-Forwarded-For": "10.0.0.8"}
         password_id = gate.store.add_password("visitor", "a long access password")
@@ -823,6 +863,66 @@ class SignInTests(InterfaceTests):
         self.assertFalse(json.loads(super().request("GET", "/great/api/status", headers=self.guest)[2])["admin"])
         self.assertEqual(super().request("GET", "/great/api/settings", headers=self.guest)[0], 403)
 
+    def test_calls_from_this_machine_need_a_signature(self):
+        ws = {"X-Vizhub-Workspace": ALICE}
+        direct = lambda method, path, headers: InterfaceTests.request(self, method, path, headers=dict(ws, **headers))[0]
+        body, content_type = multipart({"assembly": "hg38", "fgText": "chrA\t100\t200\n"})
+        job = json.loads(self.request("POST", "/great/api/jobs", body, dict(ws, **{"Content-Type": content_type}))[2])["job"]["id"]
+        name = self.module.INTERNAL_HEADER
+        signed = self.httpd.sign_in[0].internal_headers("great")
+        with mock.patch.dict(os.environ, {"OMICS_CANVAS_AUTH": str(Path(self.temporary.name) / "auth")}):
+            self.assertEqual(server.load_sign_in()[0].service, "great")  # as server.py names itself
+        for headers in ({}, {name: "garbage"}, {name: signed[name][:-1]}, {name: "\xe9" * 75}, {name: "1" * 60000},
+                        self.httpd.sign_in[0].internal_headers("genome-canvas"),  # what GREAT sends there
+                        dict(signed, **{"X-Forwarded-For": "10.0.0.8"})):
+            for method, path in (("GET", "/great/api/status"), ("GET", "/great/api/jobs"), ("POST", "/great/api/jobs"),
+                                 ("DELETE", "/great/api/jobs/" + job)):
+                with self.subTest(method=method, path=path, headers=str(headers)[:80]):
+                    self.assertEqual(direct(method, path, headers), 401)
+        self.assertTrue((self.httpd.great.jobs_dir / job).exists())
+        self.assertEqual(direct("GET", "/great/api/health", {}), 200)
+        self.assertEqual(direct("GET", "/great/api/status", signed), 200)
+        self.assertEqual(direct("DELETE", "/great/api/jobs/" + job, signed), 200)
+
+    def test_workspaces_and_files_of_a_genome_canvas_that_asks_for_sign_in(self):
+        root = Path(self.temporary.name)
+        gate = self.module.Gate(root / "auth-state", "great")
+        with genome_canvas(root) as address:
+            (root / "tracks" / "a.bed").write_bytes(BED_OF_ALICE)
+            cookie = "{}={}".format(self.module.COOKIE, gate.store.create_session("alice", "account", True))
+            urllib.request.urlopen(urllib.request.Request(address + "/api/workspaces", data=b'{"name": "Lab"}', headers={
+                "Cookie": cookie, "Content-Type": "application/json"}), timeout=10).close()
+            unsigned = server.Canvas(address, "/genome-canvas/")
+            self.assertEqual(unsigned.workspaces(), [])
+            canvas = server.Canvas(address, "/genome-canvas/", gate)
+            lab = next(w for w in canvas.workspaces() if w["name"] == "Lab")
+            self.assertEqual((lab["kind"], lab["creator"]), ("manual", "alice"))
+            data = "/data/{}/{}/a.bed".format(lab["id"], hashlib.sha256(str((root / "tracks").resolve()).encode()).hexdigest()[:12])
+            self.assertEqual(canvas.fetch(data, 1000), BED_OF_ALICE)
+            with self.assertRaisesRegex(great.InputError, "HTTP 401"):
+                unsigned.fetch(data, 1000)
+
+    def test_the_signature_goes_to_genome_canvas_only(self):
+        canvas, key = self.httpd.canvas, self.httpd.sign_in[0].key
+        canvas.workspaces(max_age=0)
+        self.assertEqual(canvas.fetch("/data/moved", 1000), BED_OF_ALICE)
+        self.assertEqual([path for path, _ in FakeCanvas.signatures],
+                         ["/api/workspaces", "/data/moved", "/data/{}/root1/peaks/a.bed".format(ALICE)])
+        self.assertEqual([bool(value) and key.signed(value, "genome-canvas") for _, value in FakeCanvas.signatures], [True, True, False])
+        self.assertIsNone(FakeCanvas.signatures[2][1])  # not sent on to where it redirects
+        # an address someone gives, even this one: let through here only to see what would be sent
+        FakeCanvas.signatures = []
+        address = "http://{}:{}/data/{}/root1/peaks/a.bed".format(*self.canvas_httpd.server_address[:2], ALICE)
+        with mock.patch.object(server, "validate_public_url", lambda url: url), \
+                mock.patch.object(server, "check_public_address", lambda address: None):
+            body, content_type = multipart({"assembly": "hg38", "fgURL": address})
+            status, _, text = self.request("POST", "/great/api/jobs", body, {"Content-Type": content_type})
+        self.assertEqual(status, 200, text)
+        self.assertEqual([value for path, value in FakeCanvas.signatures if path.startswith("/data/")], [None])
+        canvas.gate = None  # no sign-in: as before
+        canvas.workspaces(max_age=0)
+        self.assertEqual(FakeCanvas.signatures[-1], ("/api/workspaces", None))
+
     def test_who_may_delete_an_analysis(self):
         gate = self.httpd.sign_in[0]
         carol = {"Cookie": "{}={}".format(self.module.COOKIE, gate.store.create_session("carol", "account", True))}
@@ -835,7 +935,7 @@ class SignInTests(InterfaceTests):
             job = json.loads(text)["job"]
             self.assertNotIn("account", job)
             job = job["id"]
-            headers = dict(who, **{"X-Vizhub-Workspace": workspace})  # {}: another backend on this machine, not the gateway
+            headers = dict(who, **{"X-Vizhub-Workspace": workspace})
             listed = json.loads(InterfaceTests.request(self, "GET", "/great/api/jobs", headers=headers)[2])["jobs"]
             listed = next(item for item in listed if item["id"] == job)
             self.assertNotIn("account", listed)
@@ -856,12 +956,13 @@ class SignInTests(InterfaceTests):
         FakeCanvas.workspaces = FakeCanvas.workspaces + [{"id": lab, "name": "Lab", "kind": "manual", "creator": "alice"},
                                                          {"id": old, "name": "Old", "kind": "manual", "creator": None}]
         self.httpd.canvas.cache = (0, [])
+        internal = gate.internal_headers("great")  # another backend on this machine, not the gateway
         lab_words = "the creator of workspace Lab or an administrator"
         for maker, workspace, own, words in (  # run by (None: the access password), in, whose it is, who a refusal names
                 (bob, ALICE, "alice bob", "bob, alice or an administrator"), (None, ALICE, "alice", "alice or an administrator"),
                 (bob, lab, "alice bob", "bob, " + lab_words), (None, lab, "alice", lab_words),
                 (bob, old, "bob", "bob or an administrator"), (None, old, "", "an administrator")):
-            for name, who in (("guest", self.guest), ("alice", self.alice), ("bob", bob), ("carol", carol), ("admin", admin), ("internal", {})):
+            for name, who in (("guest", self.guest), ("alice", self.alice), ("bob", bob), ("carol", carol), ("admin", admin), ("internal", internal)):
                 with self.subTest(workspace=workspace, words=words, who=name):
                     may = name in own.split() + ["admin", "internal"]
                     status, answer, kept = delete(who, maker, workspace)

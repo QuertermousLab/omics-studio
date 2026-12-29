@@ -23,8 +23,16 @@ the server's files.
   the server keeps its SHA-256 in `state/auth/auth.sqlite3` with who signed in, how, from where and when.
 - The hub, Genome Canvas and GREAT each check it (`sessions.Gate`, cached 15 s) when `OMICS_CANVAS_AUTH` names the
   state folder (the units set it while `VIZHUB_SIGN_IN=on` in `deploy/site.env`). Without a session a page redirects
-  to `/auth/login?next=<the page>` and returns there after signing in; the API and data answer 401. Requests one
-  backend makes to another on 127.0.0.1 (no `X-Forwarded-For`, so not through the gateway) are trusted.
+  to `/auth/login?next=<the page>` and returns there after signing in; the API and data answer 401.
+- Being on the server is no sign-in. The hub and GREAT sign their calls to Genome Canvas with `X-Omics-Internal`: the time,
+  and the HMAC-SHA256 of the called service's name and the time under `state/auth/internal.key` (random, 600, made by the
+  first backend that starts). Within 60 s, from 127.0.0.1 and without `X-Forwarded-For` (not through the gateway, which
+  drops the header) that service trusts the call, and no other does. A key that is too short, another account's or open to
+  others is refused, and the log says so: delete it, a new one is made.
+- To ask a backend from the command line, as the account running the site:
+  `python3 auth/sessions.py internal-header hub | curl -s -H @- http://127.0.0.1:8893/hub/api/…` (it prints one such header,
+  never the key; not as an argument of `curl`, which other users can read). The services: `hub`, `genome-canvas`, `great`,
+  `alphagenome`; Omics Workbench takes no internal calls.
 - Open without a session: `/auth/*`, the health checks, and GREAT's `/great/public*/cgi-bin/*.php` and `/great/rgreat.R`.
 - Sessions with "keep me signed in" end `rememberDays` (365) after their last use, others when the browser closes or
   after `idleHours` (12) without use. A session of an access password ends when the password expires, is disabled or
@@ -90,6 +98,6 @@ longer check sessions. A stand-alone Genome Canvas or GREAT, the Mac app's This 
 - Over plain HTTP the password itself is encrypted in the browser (RSA-2048, a key made when the server starts and a
   single-use nonce per form), but the session cookie is not: someone who can read the network traffic could reuse it.
   Serving the site over HTTPS closes that gap.
-- Anyone who can run commands on THOR can reach the backends on 127.0.0.1 directly; that is by design (accounts on
-  THOR may read each other's data anyway). The sign-in keeps out people on the network without an account or an
-  access password.
+- Anyone who can run commands on THOR can reach the backends' ports on 127.0.0.1 directly, and is asked to sign in there
+  as everywhere (until 2026-12-28 such requests were trusted). Whoever sees a signature can use it for 60 s, but
+  only on the service it was made for: one caught on a stopped Genome Canvas's port opens neither the hub nor GREAT.

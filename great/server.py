@@ -89,7 +89,7 @@ def load_sign_in():
     spec = importlib.util.spec_from_file_location("omics_canvas_sessions", str(module_path))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.Gate(folder), module
+    return module.Gate(folder, "great"), module
 
 
 def read_config():
@@ -178,14 +178,22 @@ PUBLIC_OPENER = build_opener(SafeRedirects(), PublicHTTPHandler(), PublicHTTPSHa
 # ---------------------------------------------------------------- Genome Canvas (workspaces, files)
 
 class Canvas:
-    """Genome Canvas at `url` (internal), published at `path` (/genome-canvas/ behind the gateway)."""
+    """Genome Canvas at `url` (internal), published at `path` (/genome-canvas/ behind the gateway); `gate`: the sign-in
+    whose key signs the calls to it (None: no sign-in)."""
 
-    def __init__(self, url, path):
+    def __init__(self, url, path, gate=None):
         self.url = url.rstrip("/")
         self.path = "/" + path.strip("/") + "/" if path.strip("/") else "/"
+        self.gate = gate
         self.lock = Lock()
         self.cache = (0, [])
         self.miss_refresh = 0  # when an unknown workspace id last made the list be read again
+
+    def open(self, path, timeout):
+        request = Request(self.url + path)
+        for name, value in (self.gate.internal_headers("genome-canvas") if self.gate else {}).items():
+            request.add_unredirected_header(name, value)  # for Genome Canvas only: not sent on to where it redirects
+        return build_opener().open(request, timeout=timeout)
 
     def workspaces(self, max_age=30):
         with self.lock:
@@ -193,7 +201,7 @@ class Canvas:
             if time.time() - stamp < max_age:
                 return items
         try:
-            with build_opener().open(self.url + "/api/workspaces", timeout=5) as response:
+            with self.open("/api/workspaces", timeout=5) as response:
                 items = json.loads(response.read().decode("utf-8")).get("workspaces", [])
         except (OSError, ValueError):
             items = self.cache[1]
@@ -218,7 +226,7 @@ class Canvas:
     def fetch(self, data_path, maximum):
         """A file through Genome Canvas's /data/ URLs."""
         try:
-            with build_opener().open(self.url + data_path, timeout=120) as response:
+            with self.open(data_path, timeout=120) as response:
                 body = response.read(maximum + 1)
         except HTTPError as exc:
             raise great_tools.InputError("Genome Canvas could not read the file (HTTP {})".format(exc.code))
@@ -842,7 +850,8 @@ def main():
     folder = lambda value: Path(os.path.expanduser(value)) if Path(os.path.expanduser(value)).is_absolute() \
         else APP_DIR / os.path.expanduser(value)  # relative to great/
     great = great_service.GreatService(folder(a.data), folder(a.state), admins=config.get("admins", []))
-    server = GreatServer((a.host, a.port), great, Canvas(a.canvas, a.canvas_path), load_sign_in())
+    sign_in = load_sign_in()
+    server = GreatServer((a.host, a.port), great, Canvas(a.canvas, a.canvas_path, sign_in[0]), sign_in)
     # after the port is bound (not while another server holds it): analyses the previous process was running
     interrupted = great.mark_interrupted()
     if interrupted:

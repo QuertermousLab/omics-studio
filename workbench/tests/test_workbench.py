@@ -4,11 +4,13 @@
 """
 
 import base64
+import http.client
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -185,6 +187,35 @@ class Permissions(unittest.TestCase):
         s = {"id": "x", "name": "X", "host": "10.0.0.1", "port": 22, "user": "u"}
         self.assertNotEqual(remote.Target(s, "u", "a").control_path(), remote.Target(s, "u", "b").control_path())
         self.assertNotEqual(remote.Target(s, "u").control_path(), remote.Target(s, "u", "a").control_path())
+
+
+class SignIn(unittest.TestCase):
+    def test_calls_from_this_machine_are_not_signed_in(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.dict(os.environ, {"OMICS_CANVAS_AUTH": os.path.join(folder, "auth")}):
+                app = server.App(os.path.join(folder, "state"), "", 60)
+            httpd = server.Server(("127.0.0.1", 0), server.Handler)
+            httpd.app = app
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                for method, path, status in (("GET", "/workbench/api/health", 200), ("GET", "/workbench/api/jobs", 401),
+                                             ("POST", "/workbench/api/jobs", 401), ("DELETE", "/workbench/api/jobs/abcdefabcdef", 401)):
+                    connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+                    connection.request(method, path)
+                    self.assertEqual(connection.getresponse().status, status, path)
+                    connection.close()
+                gate = app.gate[0]
+                self.assertIsNone(gate.service)  # it takes no internal calls, whoever they are signed for
+                for service in app.gate[1].INTERNAL_SERVICES:
+                    signed = gate.internal_headers(service)
+                    self.assertIsNone(gate.identity(signed, "127.0.0.1"))
+                    connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+                    connection.request("GET", "/workbench/api/jobs", headers=signed)
+                    self.assertEqual(connection.getresponse().status, 401, service)
+                    connection.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 class LocalJob(unittest.TestCase):

@@ -32,8 +32,10 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
   never loads mod_http2, but the scan goes by the package version: reinstall Apache only at 2.4.71 or later and with
   the administrator's agreement. `VIZHUB_GATEWAY=auto` then runs
   `gateway/gateway.py` (Python, the same routes as `apache.conf.in`, keep both in step). It must keep adding
-  X-Forwarded-For: the backends treat requests from 127.0.0.1 without it as their own internal calls, so anything that
-  lets a client's bytes reach a backend unparsed is a sign-in bypass (two such holes were closed on 2026-12-16/17).
+  X-Forwarded-For and dropping a client's X-Omics-Internal: a backend takes a request from 127.0.0.1 without the first and
+  with a second signed for that backend for another's own call, which nothing limits (`auth/sessions.py`; until 2026-12-28
+  the address alone was enough, so every local user was signed in). Never let a client's bytes reach a backend unparsed
+  (two such holes were closed on 2026-12-16/17).
   The WebSocket tunnel (`tunnel`) is for the JupyterLab catch-all route only, only for a GET with `Upgrade: websocket`
   and no Content-Length / Transfer-Encoding, and relays bytes only after JupyterLab answered 101 (any other answer is
   relayed as one response, then closed); never tunnel another route. Open point: `apache.conf.in`'s Jupyter WebSocket
@@ -73,7 +75,8 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
 ## Rules
 
 - **Permissions of the checkout** (since 2026-11-13): owned by `quanyiz:quanyiz` and writable by nobody else (`go-w`),
-  `state/auth/` (sessions, access passwords) and `state/alphagenome/` (FREYA's SSH key) 700 with their files 600,
+  `state/auth/` (sessions, access passwords, `internal.key`) and `state/alphagenome/` (FREYA's SSH key) 700 with their
+  files 600,
   `state/workbench/settings.json` 600. The lab's `/nfs` is 777, and a recursive `chmod 777` there on 2026-12-23 opened
   this checkout, the sign-in database and the SSH key to everyone; that is why it moved to the home folder. Never move
   it back to `/nfs`, never `chmod 777` here, and keep nothing private on `/nfs`. The unit templates set `UMask=0022`
@@ -83,6 +86,12 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
 - **Users' conversions run inside `vizhub-hub`.** Before `./vizhubctl restart hub`, check
   `GET /hub/api/jobs` (with the user's `X-Vizhub-Workspace`) — a restart interrupts them; they resume from
   their checkpoints, but the step in progress is redone. Web-only changes need no restart (`./vizhubctl build`).
+  Being on THOR is not enough to ask the hub: `python3 auth/sessions.py internal-header hub | curl -s -H @- -H
+  "X-Vizhub-Workspace: <id>" http://127.0.0.1:8893/hub/api/jobs` (as the site's account; by the pipe, because other
+  users can read a command's arguments).
+- **Restart the hub, Genome Canvas and GREAT together** when the signature of their calls comes or changes
+  (`auth/sessions.py`; first with the 2026-12-28 fix): a new Genome Canvas answers an old hub or GREAT 401, and they then
+  know no workspaces. Every backend keeps the old rule until it is restarted: AlphaGenome too, and the gateway.
 - **Workspaces** are chosen in one window everywhere: `genome-canvas/workspace-chooser.mjs` (the hub's
   `common.ts` and GREAT import it from `/genome-canvas/`; keep its `?v=` the same in all of them). It also opens by
   itself (no workspace in Genome Canvas, access-password sign-ins), holds the manager (hide / restore Home, delete

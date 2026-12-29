@@ -6,9 +6,16 @@ set in the admin page), when, and until when. "Remember me" sessions last `remem
 last use; others end with the browser and after `idleHours` without use. Sessions of an access password end when the
 password expires, is disabled or deleted.
 
-Backends call `Gate(state_dir).identity(headers, client_address)`: the signed-in identity, or None. Requests a backend
-makes to another on 127.0.0.1 (no X-Forwarded-For: they did not come through the gateway) count as trusted. Results
+Backends call `Gate(state_dir, their name).identity(headers, client_address)`: the signed-in identity, or None. Results
 are cached a few seconds, so a revoked session stops working within CACHE_SECONDS.
+
+Coming from this machine proves nothing (every local user can reach the backends' ports). A backend that calls another
+signs the call with `Gate.internal_headers(the other's name)`: X-Omics-Internal, a time and the HMAC of that name and time
+under <state>/auth/internal.key, which only the account running the site can read. Such a call, made on 127.0.0.1 and not
+through the gateway (no X-Forwarded-For), is "internal" to the backend it names, and to no other: nothing is limited. For
+the command line, one such header line (never the key):
+
+    python3 auth/sessions.py internal-header hub [the auth state folder] | curl -s -H @- http://127.0.0.1:8893/hub/api/...
 
 Standard library only (Python 3.8+): Genome Canvas and GREAT import it from ../auth.
 """
@@ -21,6 +28,9 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
+import sys
+import tempfile
 import threading
 import time
 from http.cookies import SimpleCookie
@@ -40,7 +50,11 @@ DEFAULT_SETTINGS = {
     "disabledAccounts": [],  # THOR accounts that may not sign in (set_account_disabled; the admin page's switches)
 }
 PBKDF2_ROUNDS = 200000
-TRUSTED_NETWORKS = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
+INTERNAL_HEADER = "X-Omics-Internal"  # <unix seconds>.<HMAC-SHA256, hex>; the gateways drop a client's
+INTERNAL_SECONDS = 60  # how far a signature's time may be from now, either way
+INTERNAL_KEY_BYTES = 32
+INTERNAL_SERVICES = ("hub", "genome-canvas", "great", "alphagenome")  # who takes such calls (Omics Workbench takes none)
+THIS_MACHINE = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -91,15 +105,107 @@ def clear_cookie_header():
     return "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".format(COOKIE)
 
 
-def is_trusted_internal(client_address, headers):
-    """A request one backend sends another directly on this machine (not through the gateway)."""
-    if headers.get("X-Forwarded-For"):
+class InternalKey:
+    """<state>/auth/internal.key: what the backends sign their calls to each other with. One that others could have read
+    or written is refused, not repaired: no call is internal then (the reason is in the log), people still sign in."""
+
+    def __init__(self, state_dir):
+        self.path = Path(state_dir) / "internal.key"
+        self.reported = set()
+
+    def refuse(self, why):
+        if why not in self.reported:  # once, not for every request
+            self.reported.add(why)
+            print("Sign-in: the backends' calls to each other are refused: {} {}".format(self.path, why),
+                  file=sys.stderr, flush=True)
+
+    def create(self):
+        """Make the key unless there is one. Services that start together all end up with the first one's: it gets its
+        name by a link, which never replaces a file and never shows an unfinished one."""
+        if os.path.lexists(str(self.path)):
+            return
+        temporary = None
+        try:
+            handle, temporary = tempfile.mkstemp(prefix=".internal.key.", dir=str(self.path.parent))
+            with os.fdopen(handle, "wb") as out:
+                os.fchmod(out.fileno(), 0o600)
+                out.write(secrets.token_bytes(INTERNAL_KEY_BYTES))
+                out.flush()
+                os.fsync(out.fileno())
+            os.link(temporary, str(self.path))
+        except FileExistsError:
+            pass  # another service was first
+        except OSError as error:
+            self.refuse("could not be made ({})".format(error.strerror or error))
+        finally:
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+
+    def read(self):
+        """The key, or None. Read each time (only signed calls need it): a repaired or new file counts at once."""
+        try:
+            handle = os.open(str(self.path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as error:
+            return self.refuse("could not be read ({})".format(error.strerror or error))
+        try:
+            facts = os.fstat(handle)
+            if not stat.S_ISREG(facts.st_mode):
+                return self.refuse("is not a regular file")
+            if facts.st_uid != os.geteuid():
+                return self.refuse("belongs to another account")
+            if facts.st_mode & 0o077:
+                return self.refuse("is open to other accounts (mode {:o}): delete it, a new one is made".format(
+                    stat.S_IMODE(facts.st_mode)))
+            key = os.read(handle, 1024)
+        except OSError as error:
+            return self.refuse("could not be read ({})".format(error.strerror or error))
+        finally:
+            os.close(handle)
+        if len(key) < INTERNAL_KEY_BYTES:
+            return self.refuse("is too short: delete it, a new one is made")
+        self.reported.clear()
+        return key
+
+    @staticmethod
+    def signature(key, service, stamp):
+        message = "omics-studio internal call v2\n{}\n{}".format(service, stamp)
+        return hmac.new(key, message.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def header(self, service):
+        """The header's value for a call to `service` made now, or None without a usable key."""
+        internal_service(service)
+        key = self.read()
+        stamp = str(int(time.time()))
+        return "{}.{}".format(stamp, self.signature(key, service, stamp)) if key else None
+
+    def signed(self, value, service):
+        """Whether `value` is a header signed with the key for `service` within INTERNAL_SECONDS of now."""
+        match = re.fullmatch(r"([0-9]{1,12})\.([0-9a-f]{64})", value) if isinstance(value, str) else None
+        if not match or abs(time.time() - int(match.group(1))) > INTERNAL_SECONDS:
+            return False
+        key = self.read()
+        return bool(key) and hmac.compare_digest(self.signature(key, service, match.group(1)), match.group(2))
+
+
+def internal_service(name):
+    if name not in INTERNAL_SERVICES:
+        raise ValueError("{!r} is not a service that takes internal calls: {}".format(name, ", ".join(INTERNAL_SERVICES)))
+    return name
+
+
+def is_trusted_internal(client_address, headers, key, service):
+    """A request one backend sends `service` directly on this machine (not through the gateway), signed with `key` for it."""
+    value = headers.get(INTERNAL_HEADER)
+    if not service or not value or headers.get("X-Forwarded-For") is not None:
         return False
     try:
         address = ipaddress.ip_address(client_address)
     except ValueError:
         return False
-    return any(address in network for network in TRUSTED_NETWORKS)
+    return any(address in network for network in THIS_MACHINE) and key.signed(value, service)
 
 
 class Store:
@@ -381,15 +487,28 @@ class Store:
 
 
 class Gate:
-    """What a backend asks for each request: who is signed in (cached), or None."""
+    """What a backend asks for each request: who is signed in (cached), or None. `service`: the backend's name, one of
+    INTERNAL_SERVICES; without it the backend takes no internal calls."""
 
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, service=None):
+        self.service = None if service is None else internal_service(service)
         self.store = Store(state_dir)
+        self.key = InternalKey(state_dir)
+        self.key.create()
         self.cache = {}
         self.lock = threading.Lock()
 
+    def internal_headers(self, service):
+        """The header of a call to `service`, another backend on this machine: make it for each call. Only for that
+        backend's configured address, never for one someone gave, nor along a redirect (urllib: add_unredirected_header).
+        {} without a usable key: the other backend then answers 401."""
+        internal_service(service)
+        self.key.create()
+        value = self.key.header(service)
+        return {INTERNAL_HEADER: value} if value else {}
+
     def identity(self, headers, client_address):
-        if is_trusted_internal(client_address, headers):
+        if is_trusted_internal(client_address, headers, self.key, self.service):
             return {"user": "(internal)", "method": "internal", "admin": False}
         token = cookie_token(headers.get("Cookie"))
         if not token:
@@ -425,3 +544,20 @@ def wants_html(method, headers):
 def login_location(next_path):
     from urllib.parse import quote
     return "/auth/login?next=" + quote(next_path or "/", safe="")
+
+
+def main(arguments):
+    if not 2 <= len(arguments) <= 3 or arguments[0] != "internal-header" or arguments[1] not in INTERNAL_SERVICES:
+        print("usage: python3 sessions.py internal-header {} [auth state folder; default: state/auth beside auth/]".format(
+            "|".join(INTERNAL_SERVICES)), file=sys.stderr)
+        return 2
+    folder = arguments[2] if len(arguments) > 2 else Path(__file__).resolve().parent.parent / "state" / "auth"
+    value = InternalKey(folder).header(arguments[1])  # the services make the key, this only uses it
+    if not value:
+        return 1
+    print("{}: {}".format(INTERNAL_HEADER, value))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

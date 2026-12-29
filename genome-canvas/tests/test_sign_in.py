@@ -25,7 +25,7 @@ class SignInTests(unittest.TestCase):
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
         self.previous = (server.SIGN_IN, server.SIGN_IN_MODULE)
-        server.SIGN_IN, server.SIGN_IN_MODULE = self.module.Gate(root / "auth"), self.module
+        server.SIGN_IN, server.SIGN_IN_MODULE = self.module.Gate(root / "auth", "genome-canvas"), self.module
         self.token = server.SIGN_IN.store.create_session("alice", "account", True)
         self.httpd = server.GenomeCanvasHTTPServer(("127.0.0.1", 0), server.GenomeCanvasHandler,
                                                    WorkspaceStore(root / "workspaces.sqlite3"), root)
@@ -39,7 +39,7 @@ class SignInTests(unittest.TestCase):
 
     def request(self, path, headers=None, method="GET"):
         connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
-        # through the gateway: X-Forwarded-For set (direct calls from this machine are trusted)
+        # through the gateway: X-Forwarded-For set
         connection.request(method, path, headers=dict({"X-Forwarded-For": "10.0.0.8", "X-Forwarded-Prefix": "/genome-canvas"},
                                                       **(headers or {})))
         response = connection.getresponse()
@@ -60,6 +60,39 @@ class SignInTests(unittest.TestCase):
         server.SIGN_IN.store.delete_session(self.token)
         server.SIGN_IN.cache.clear()
         self.assertEqual(self.request("/api/workspaces", cookie)[0], 401)
+
+    def test_the_server_names_itself(self):
+        folder = str(Path(self.temporary.name) / "auth")
+        with mock.patch.dict(server.os.environ, {"OMICS_CANVAS_AUTH": folder}), mock.patch.object(server, "LOCAL_MODE", False):
+            gate = server.load_sign_in()[0]
+        self.assertEqual(gate.service, "genome-canvas")
+        for by in (gate, self.module.Gate(folder, "hub"), self.module.Gate(folder, "great")):
+            self.assertEqual(gate.identity(by.internal_headers("genome-canvas"), "127.0.0.1")["method"], "internal")
+        self.assertIsNone(gate.identity(gate.internal_headers("hub"), "127.0.0.1"))
+
+    def test_calls_from_this_machine_need_a_signature(self):
+        def direct(method, path, headers=None):  # not through the gateway: no X-Forwarded-For
+            connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+            connection.request(method, path, body="{}" if method == "POST" else None, headers=headers or {})
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            return response.status
+
+        workspace = self.httpd.workspace_store.create("Lab", "alice")["id"]
+        name = self.module.INTERNAL_HEADER
+        signed = server.SIGN_IN.internal_headers("genome-canvas")
+        for headers in ({}, {name: "garbage"}, {name: signed[name][:-1]}, {name: "\xe9" * 75}, {name: "1" * 60000},
+                        server.SIGN_IN.internal_headers("hub"), server.SIGN_IN.internal_headers("great"),
+                        dict(signed, **{"X-Forwarded-For": "10.0.0.8"})):
+            for method, path in (("GET", "/api/workspaces"), ("GET", "/data/root/x.bam"), ("POST", "/api/profiles"),
+                                 ("POST", "/api/workspaces/restore"), ("DELETE", "/api/workspaces/" + workspace)):
+                with self.subTest(method=method, path=path, headers=str(headers)[:80]):
+                    self.assertEqual(direct(method, path, headers), 401)
+        self.assertIsNotNone(self.httpd.workspace_store.get_manual(workspace))
+        self.assertEqual(direct("GET", "/api/health"), 200)
+        self.assertEqual(direct("GET", "/api/workspaces", signed), 200)
+        self.assertEqual(direct("DELETE", "/api/workspaces/" + workspace, signed), 200)
 
     def test_access_password_workspaces_last_one_browser_session(self):
         # THOR accounts keep their workspace for a year; people with an access password choose it on each visit
@@ -122,7 +155,9 @@ class RightsTests(unittest.TestCase):
 
     def ask(self, who, method, path, body=None, workspace=None):
         headers = {"Content-Type": "application/json", "Cookie": "genome_canvas_workspace=" + (workspace or self.homes["alice"])}
-        if who != "internal":
+        if who == "internal":  # the hub or GREAT
+            headers.update(server.SIGN_IN.internal_headers("genome-canvas"))
+        else:
             headers["X-Forwarded-For"] = "10.0.0.8"
         if who in self.tokens:
             headers["Cookie"] += "; {}={}".format(self.module.COOKIE, self.tokens[who])

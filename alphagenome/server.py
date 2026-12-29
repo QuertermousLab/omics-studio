@@ -61,7 +61,7 @@ def load_sign_in():
     spec = importlib.util.spec_from_file_location("omics_canvas_sessions", str(module_path))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.Gate(folder), module
+    return module.Gate(folder, "alphagenome"), module
 
 
 # ---------------------------------------------------------------- the GPU server
@@ -520,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in self.headers.items():
                 # Omics Studio's session cookie and sign-in headers stay here: AlphaGenome has no use for them
                 if k.lower() in HOP or k.lower() in ("content-length", "cookie", "authorization", "x-remote-user",
-                                                      "accept-encoding"):
+                                                      "x-omics-internal", "accept-encoding"):
                     continue
                 conn.putheader(k, v)
             # uncompressed through the tunnel: the Atlas would answer zstd, which not every browser reads

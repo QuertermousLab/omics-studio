@@ -9,8 +9,9 @@ Routes (as apache.conf): slashless entry points redirect (/great -> /great/, /au
 /spatial/, /single-cell/, /crispr/ -> hub; /genome-canvas/ -> Genome Canvas (prefix stripped, X-Forwarded-Prefix);
 /auth/ /admin/ -> sign-in; /great/ -> GREAT; /workbench/ -> Omics Workbench; /alphagenome/ -> AlphaGenome; everything else -> JupyterLab (with
 WebSocket upgrades), or 404 without it. Like mod_proxy it keeps Host, adds X-Forwarded-For / -Host / -Server (the
-backends tell proxied requests from their own internal calls by X-Forwarded-For) and drops X-Remote-User. Bodies are
-streamed both ways, so large downloads and uploads do not sit in memory.
+backends never take a request with it for one of their own internal calls) and drops X-Remote-User and X-Omics-Internal
+(the signature of those calls, auth/sessions.py). Bodies are streamed both ways, so large downloads and uploads do not
+sit in memory.
 """
 
 import argparse
@@ -116,8 +117,8 @@ class Gateway(BaseHTTPRequestHandler):
         forwarded = None
         for k, v in self.headers.items():
             lk = k.lower()
-            if lk in HOP or lk in ("x-remote-user", "x-forwarded-prefix", "x-forwarded-host", "x-forwarded-server",
-                                   "content-length"):
+            if lk in HOP or lk in ("x-remote-user", "x-omics-internal", "x-forwarded-prefix", "x-forwarded-host",
+                                   "x-forwarded-server", "content-length"):
                 continue
             if lk == "x-forwarded-for":
                 forwarded = v
@@ -205,7 +206,7 @@ class Gateway(BaseHTTPRequestHandler):
                 for k, v in headers:
                     conn.putheader(k, v)
                 # one backend connection per request, closed after it: whatever a backend leaves unread of a body is
-                # never taken for another request (one without X-Forwarded-For would pass for an internal call)
+                # never taken for another request (one with headers the gateway has not checked)
                 conn.putheader("Connection", "close")
                 if body is not None and length is None:
                     conn.putheader("Transfer-Encoding", "chunked")

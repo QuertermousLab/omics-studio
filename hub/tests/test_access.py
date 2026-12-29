@@ -2,13 +2,18 @@
 (the sign-in middleware included) with a throwaway tree and sign-in store. Needs FastAPI (the hub's venv)."""
 
 import asyncio
+import contextlib
+import http.server
 import json
 import os
 import shutil
+import subprocess
 import sys
+import threading
 import time
 import types
 import unittest
+import urllib.request
 import warnings
 from pathlib import Path
 from unittest import mock
@@ -18,6 +23,7 @@ from test_server_fixes import A, B, HUB, screen, slide
 
 sys.path.insert(0, str(HUB))
 AUTH = HUB.parent / 'auth' / 'sessions.py'
+CANVAS = HUB.parent / 'genome-canvas' / 'server.py'
 # A is alice's Home and B bob's; LAB is a manual workspace alice created, OPEN one nobody is known to have created
 LAB = {'id': 'manual-' + 'c' * 18, 'name': 'Lab'}
 OPEN = {'id': 'manual-' + 'd' * 18, 'name': 'Old'}
@@ -56,6 +62,28 @@ def call(app, method, path, headers, body=None, client='127.0.0.1'):
     return sent[0]['status'], data
 
 
+@contextlib.contextmanager
+def genome_canvas(root):
+    """A real Genome Canvas in a process of its own, with the sign-in of <root>/auth-state: its address."""
+    ready = Path(root) / 'canvas.json'
+    (Path(root) / 'tracks').mkdir()
+    process = subprocess.Popen(
+        [sys.executable, '-B', str(CANVAS), '--host', '127.0.0.1', '--port', '0', '--ready-file', str(ready)],
+        env=dict(os.environ, OMICS_CANVAS_AUTH=str(Path(root) / 'auth-state'), GENOME_CANVAS_LOCAL_MODE='',
+                 GENOME_CANVAS_STATE_DIR=str(Path(root) / 'canvas-state'), GENOME_DATA_ROOTS=str(Path(root) / 'tracks')),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 30
+        while not ready.exists():
+            if process.poll() is not None or time.time() > deadline:
+                raise RuntimeError('Genome Canvas did not start')
+            time.sleep(0.05)
+        yield 'http://127.0.0.1:{}'.format(json.loads(ready.read_text())['port'])
+    finally:
+        process.kill()
+        process.wait()
+
+
 @unittest.skipUnless(base.HAVE_FASTAPI and AUTH.is_file(), 'needs FastAPI (the hub venv) and ../auth')
 class AccessTest(unittest.TestCase):
     def setUp(self):
@@ -84,9 +112,81 @@ class AccessTest(unittest.TestCase):
             with mock.patch.object(self.s, 'SIGN_IN', None):
                 return call(self.s.app, method, path, {'X-Vizhub-Workspace': ws['id'], 'X-Forwarded-For': '10.0.0.8'}, body)
         headers = {'X-Vizhub-Workspace': ws['id']}
-        if who != 'internal':
+        if who == 'internal':
+            headers.update(self.s.SIGN_IN.internal_headers('hub'))
+        else:
             headers.update({'X-Forwarded-For': '10.0.0.8', 'Cookie': f'{self.s.SIGN_IN_MODULE.COOKIE}={self.tokens[who]}'})
         return call(self.s.app, method, path, headers, body)
+
+    # ---- calls from this machine that did not come through the gateway
+
+    def test_calls_from_this_machine_need_a_signature(self):
+        d, out = self.converted()
+        name = self.s.SIGN_IN_MODULE.INTERNAL_HEADER
+        signed = self.s.SIGN_IN.internal_headers('hub')
+        self.assertEqual(self.s.SIGN_IN.service, 'hub')  # as server.py names itself
+        gone = f'/hub/api/datasets/{d["id"]}?files=1'
+        ws = {'X-Vizhub-Workspace': A['id']}
+        for headers, client in (({}, '127.0.0.1'), ({name: 'garbage'}, '127.0.0.1'), ({name: signed[name][:-1]}, '127.0.0.1'),
+                                ({name: '\xe9' * 75}, '127.0.0.1'), ({name: '1' * 100000}, '127.0.0.1'),
+                                (self.s.SIGN_IN.internal_headers('genome-canvas'), '127.0.0.1'),  # what the hub sends there
+                                (dict(signed, **{'X-Forwarded-For': '10.0.0.8'}), '127.0.0.1'), (signed, '10.0.0.8')):
+            for method, path in (('GET', '/hub/api/datasets'), ('GET', '/hub/api/jobs'), ('GET', f'/hub/api/data/{d["id"]}/project.json'),
+                                 ('POST', '/hub/api/library/hide'), ('DELETE', gone)):
+                with self.subTest(method=method, path=path, headers=str(headers)[:80], client=client):
+                    self.assertEqual(call(self.s.app, method, path, dict(ws, **headers), client=client)[0], 401)
+        self.assertTrue(out.exists())
+        self.assertIsNotNone(self.s.registry_get(d['id']))
+        self.assertEqual(call(self.s.app, 'GET', '/hub/api/health', {})[0], 200)
+        self.assertEqual(call(self.s.app, 'GET', '/hub/api/jobs', dict(ws, **signed)), (200, []))
+        self.assertEqual(call(self.s.app, 'DELETE', gone, dict(ws, **signed))[0], 200)
+        self.assertFalse(out.exists())
+
+    def test_workspaces_come_from_a_genome_canvas_that_asks_for_sign_in(self):
+        gate = self.s.SIGN_IN_MODULE.Gate(self.root / 'auth-state', 'hub')
+        with genome_canvas(self.root) as address:
+            cookie = f'{self.s.SIGN_IN_MODULE.COOKIE}={gate.store.create_session("alice", "account", True)}'
+            urllib.request.urlopen(urllib.request.Request(f'{address}/api/workspaces', data=b'{"name": "Lab"}', headers={
+                'Cookie': cookie, 'Content-Type': 'application/json'}), timeout=10).close()
+            self.s.WORKSPACE_API = f'{address}/api/workspaces'
+            with mock.patch.object(self.s, 'SIGN_IN', None):  # a hub that does not sign its call learns nothing
+                self.s._workspaces.update(at=0.0, list=[])
+                self.assertEqual(self.s.workspace_list(), [])
+            with mock.patch.object(self.s, 'SIGN_IN', gate):
+                lab = next(w for w in self.s.workspace_list() if w['name'] == 'Lab')
+            self.assertEqual((lab['kind'], lab['creator']), ('manual', 'alice'))
+
+    def test_the_signature_goes_to_genome_canvas_only(self):
+        seen = []
+
+        class Canvas(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get('X-Omics-Internal')))
+                self.send_response(302 if self.path == '/api/workspaces' else 200)
+                self.send_header('Location', '/elsewhere')
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Canvas)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        address = f'http://127.0.0.1:{httpd.server_address[1]}'
+        self.s.WORKSPACE_API = f'{address}/api/workspaces'
+        self.s._workspaces.update(at=0.0)
+        self.s.workspace_list()
+        self.assertTrue(self.s._probe(f'{address}/health'))
+        self.assertEqual([path for path, _ in seen], ['/api/workspaces', '/elsewhere', '/health'])
+        self.assertTrue(self.s.SIGN_IN.key.signed(seen[0][1], 'genome-canvas'))
+        self.assertEqual([value for _, value in seen[1:]], [None, None])
+        with mock.patch.object(self.s, 'SIGN_IN', None):  # no sign-in: as before
+            self.s._workspaces.update(at=0.0)
+            self.s.workspace_list()
+        self.assertEqual(seen[3], ('/api/workspaces', None))
 
     def converted(self, name='x.tsv', by=None, source=True):
         """A converted screen of workspace A, as the hub records it; `source` False: its source file is gone."""

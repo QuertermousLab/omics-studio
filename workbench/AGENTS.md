@@ -54,7 +54,7 @@ User documentation: [README.md](README.md). The repository rules in [../AGENTS.m
 - `plan()["needs"]` is what a download needs (one of several programs, an AWS profile): the check and the script test the
   same list, and tools missing on the server are skipped. rclone before 1.55 (BORDEAUX has 1.50) counts as missing.
 - **Requests without an account never get what this account can reach** (2026-12-22): its SSH key opens accounts on the
-  other servers and the backends trust loopback. Shared downloads (`options["guarded"]`) and every listing for a
+  other servers and the backends' ports answer on loopback. Shared downloads (`options["guarded"]`) and every listing for a
   non-administrator (`list_remote(guarded=True)`), set by `server.py` and never by the page, go through `download.guard()`:
   sftp only with a password in the source; http(s) / ftp(s) only to public addresses, sftp not to this machine. The
   commands hold by themselves too: `GUARD_SSH_OPTS` (no key, agent, ssh config; also lftp's `connect-program`), an empty

@@ -1,14 +1,22 @@
 import base64
+import contextlib
+import hashlib
+import hmac
 import http.client
+import io
 import json
+import os
 import shutil
 import socket
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import rsa
 import server
@@ -116,15 +124,219 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.update_settings({"lockoutAttempts": 3})["lockoutAttempts"], 3)
 
     def test_gate(self):
-        gate = sessions.Gate(self.temporary.name)
+        gate = sessions.Gate(self.temporary.name, "hub")
         token = self.store.create_session("alice", "account", True)
         cookie = {"Cookie": "other=1; {}={}".format(sessions.COOKIE, token), "X-Forwarded-For": "10.0.0.1"}
         self.assertEqual(gate.identity(cookie, "127.0.0.1")["user"], "alice")
         self.assertIsNone(gate.identity({"X-Forwarded-For": "10.0.0.1"}, "127.0.0.1"))  # through the gateway
-        self.assertEqual(gate.identity({}, "127.0.0.1")["method"], "internal")  # a backend calling another
+        self.assertEqual(gate.identity(gate.internal_headers("hub"), "127.0.0.1")["method"], "internal")  # a backend calling another
+        self.assertIsNone(gate.identity({}, "127.0.0.1"))  # anyone else on this machine
         self.assertIsNone(gate.identity({}, "10.0.0.7"))
         self.assertEqual(sessions.login_location("/genome-canvas/?locus=chr1:1-2"),
                          "/auth/login?next=%2Fgenome-canvas%2F%3Flocus%3Dchr1%3A1-2")
+
+
+class InternalCallTests(unittest.TestCase):
+    """The calls the backends make to each other: signed with a key only the site's account can read."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.folder = Path(self.temporary.name)
+        self.log = io.StringIO()  # what the service's log says
+        redirect = contextlib.redirect_stderr(self.log)
+        redirect.__enter__()
+        self.addCleanup(self.temporary.cleanup)
+        self.addCleanup(redirect.__exit__, None, None, None)
+        self.gate = sessions.Gate(self.folder, "hub")
+        self.key = self.folder / "internal.key"
+
+    def header(self, seconds=0):
+        """The header as it was made `seconds` from now."""
+        now = time.time()
+        with mock.patch.object(sessions.time, "time", lambda: now + seconds):
+            return self.gate.internal_headers("hub")[sessions.INTERNAL_HEADER]
+
+    def method(self, value=None, address="127.0.0.1", gate=None, **more):
+        headers = dict({} if value is None else {sessions.INTERNAL_HEADER: value}, **more)
+        return ((gate or self.gate).identity(headers, address) or {}).get("method")
+
+    def test_only_a_signature_proves_it(self):
+        self.assertIsNone(self.method())  # from this machine, but unsigned
+        value = self.header()
+        self.assertRegex(value, r"^[0-9]{10}\.[0-9a-f]{64}$")
+        self.assertEqual(self.method(value), "internal")
+        self.assertEqual(self.method(value, "127.8.9.10"), "internal")
+        self.assertEqual(self.method(value, "::1"), "internal")
+        self.assertEqual(self.method(value, gate=sessions.Gate(self.folder, "hub")), "internal")  # another process's Gate
+        with tempfile.TemporaryDirectory() as other:
+            self.assertIsNone(self.method(value, gate=sessions.Gate(other, "hub")))  # another site's key
+        self.assertNotIn(self.key.read_bytes().hex(), value)
+
+    def test_a_signature_is_for_one_service(self):
+        gates = {name: sessions.Gate(self.folder, name) for name in sessions.INTERNAL_SERVICES}
+        nameless = sessions.Gate(self.folder)
+        cookie = "{}={}".format(sessions.COOKIE, nameless.store.create_session("alice", "account", True))
+        for signer in list(gates.values()) + [nameless]:  # whoever signs, also a nameless one
+            for target in gates:
+                value = signer.internal_headers(target)[sessions.INTERNAL_HEADER]
+                for name, gate in gates.items():
+                    self.assertEqual(self.method(value, gate=gate), "internal" if name == target else None, (target, name))
+                self.assertIsNone(self.method(value, gate=nameless))
+                self.assertEqual(self.method(value, gate=nameless, Cookie=cookie), "account")
+        stamp = str(int(time.time()))  # the time alone, as the first version signed it, or no name
+        key = self.key.read_bytes()
+        for message in ("omics-studio internal call v1\n" + stamp, "omics-studio internal call v2\n\n" + stamp,
+                        "omics-studio internal call v2\nNone\n" + stamp, stamp):
+            value = "{}.{}".format(stamp, hmac.new(key, message.encode(), hashlib.sha256).hexdigest())
+            for gate in list(gates.values()) + [nameless]:
+                self.assertIsNone(self.method(value, gate=gate))
+        self.key.chmod(0o644)  # a wrong name is an error even when nothing could be signed
+        for name in ("workbench", "Hub", "", None, "hub\n"):
+            with self.assertRaises(ValueError):
+                nameless.internal_headers(name)
+            if name is not None:
+                with self.assertRaises(ValueError):
+                    sessions.Gate(self.folder, name)
+        with self.assertRaises(TypeError):
+            nameless.internal_headers()
+
+    def test_not_through_the_gateway_nor_from_elsewhere(self):
+        value = self.header()
+        for forwarded in ("10.0.0.8", "127.0.0.1", ""):
+            self.assertIsNone(self.method(value, **{"X-Forwarded-For": forwarded}))
+        for address in ("10.0.0.7", "192.168.1.1", "2001:db8::1", "", "localhost", None):
+            self.assertIsNone(self.method(value, address))
+
+    def test_times_and_forgeries(self):
+        for seconds in (-55, 55):
+            self.assertEqual(self.method(self.header(seconds)), "internal")
+        for seconds in (-65, 65, -86400, 86400):
+            self.assertIsNone(self.method(self.header(seconds)), seconds)
+        stamp, digest = self.header().split(".")
+        flipped = ("0" if digest[0] != "0" else "1") + digest[1:]
+        later = str(int(stamp) + 1)
+        for value in ("{}.{}".format(stamp, flipped), "{}.{}".format(later, digest), "0{}.{}".format(stamp, digest),
+                      "{}.{}".format(stamp, digest.upper()), "{}.{}".format(stamp, digest[:-1]), "{}.{}0".format(stamp, digest),
+                      " {}.{}".format(stamp, digest), "{}.{}\n".format(stamp, digest), "-{}.{}".format(stamp, digest),
+                      "{}.{}".format(stamp, "0" * 64), stamp, digest, stamp + ".", "." + digest, "", ".", "x", "None", "nan." + digest,
+                      "1e9." + digest, "\u0661" * 10 + "." + digest, stamp + "." + "\u0660" * 64, stamp + ".\xe9" + digest[1:],
+                      "\udcff" + digest, "\x00", "9" * 13 + "." + digest, "9" * 100000 + "." + digest, stamp + "." + "a" * 1000000,
+                      b"bytes", 5):
+            self.assertIsNone(self.method(value), repr(value)[:90])
+
+    def test_a_bad_signature_leaves_the_cookie_to_decide(self):
+        cookie = "{}={}".format(sessions.COOKIE, self.gate.store.create_session("alice", "account", True))
+        for value in (None, "garbage", self.header(-3600)):
+            self.assertEqual(self.method(value, Cookie=cookie), "account")
+
+    def test_the_key_is_private_whatever_the_umask(self):
+        self.key.unlink()
+        for mask in (0, 0o777):
+            before = os.umask(mask)
+            try:
+                self.gate.key.create()
+            finally:
+                os.umask(before)
+            self.assertEqual(stat.S_IMODE(self.key.stat().st_mode), 0o600)
+            self.assertEqual(self.key.stat().st_size, 32)
+            self.key.unlink()
+
+    def test_one_key_for_services_that_start_together(self):
+        self.key.unlink()
+        script = ("import sys, time, sessions; print('ready', flush=True); sys.stdin.readline(); "
+                  "gate = sessions.Gate(sys.argv[1]); print(gate.key.read().hex())")
+        services = [subprocess.Popen([sys.executable, "-B", "-c", script, str(self.folder)], cwd=str(APP), stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, universal_newlines=True) for _ in range(8)]
+        for service in services:
+            self.assertEqual(service.stdout.readline(), "ready\n")
+        for service in services:
+            service.stdin.write("\n")
+            service.stdin.flush()
+        keys = {service.communicate(timeout=60)[0].strip() for service in services}
+        self.assertEqual(keys, {self.key.read_bytes().hex()})
+        # each of these finds no key and makes one: the first to name it wins
+        self.key.unlink()
+        gates, found, barrier = [sessions.InternalKey(self.folder) for _ in range(8)], [], threading.Barrier(8)
+
+        def start(key):
+            barrier.wait()
+            key.create()
+            found.append(key.read())
+
+        with mock.patch.object(sessions.os.path, "lexists", lambda path: False):
+            threads = [threading.Thread(target=start, args=(key,)) for key in gates]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual((len(found), set(found)), (8, {self.key.read_bytes()}))
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir() if "internal" in p.name), ["internal.key"])
+
+    def test_a_key_others_could_know_is_refused(self):
+        value, good = self.header(), self.key.read_bytes()
+        cookie = "{}={}".format(sessions.COOKIE, self.gate.store.create_session("alice", "account", True))
+
+        def refused(words):
+            gate = sessions.Gate(self.folder, "hub")  # a restart does not fail, and does not replace it
+            for g in (self.gate, gate):
+                self.assertIsNone(self.method(value, gate=g))
+                self.assertEqual(g.internal_headers("genome-canvas"), {})
+                self.assertEqual(self.method(value, gate=g, Cookie=cookie), "account")  # people still sign in
+            self.assertIn(words, self.log.getvalue())
+            self.assertIn(str(self.key), self.log.getvalue())
+            self.assertNotIn(good.hex(), self.log.getvalue())
+
+        for mode in (0o640, 0o604, 0o620, 0o602, 0o610, 0o666):
+            self.key.chmod(mode)
+            refused("open to other accounts (mode {:o})".format(mode))
+        self.key.chmod(0o600)
+        self.assertEqual(self.method(value), "internal")  # repaired: no restart needed
+        with mock.patch.object(sessions.os, "geteuid", lambda: os.getuid() + 1):
+            refused("belongs to another account")
+        for short in (b"", good[:31]):
+            self.key.write_bytes(short)
+            refused("too short")
+        self.key.unlink()
+        self.key.symlink_to(self.folder / "elsewhere")
+        (self.folder / "elsewhere").write_bytes(good)
+        (self.folder / "elsewhere").chmod(0o600)
+        refused("could not be read")
+        self.key.unlink()
+        self.key.mkdir(mode=0o700)
+        refused("not a regular file")
+        lines = self.log.getvalue().count("\n")
+        for _ in range(20):
+            self.method(value)
+        self.assertEqual(self.log.getvalue().count("\n"), lines)  # said once, not for every request
+
+    def test_a_folder_that_takes_no_key(self):
+        self.key.unlink()
+        with mock.patch.object(sessions.tempfile, "mkstemp", side_effect=PermissionError(13, "Permission denied")):
+            gate = sessions.Gate(self.folder, "hub")
+            self.assertEqual(gate.internal_headers("hub"), {})
+        self.assertIn("could not be made (Permission denied)", self.log.getvalue())
+        self.assertIn(sessions.INTERNAL_HEADER, gate.internal_headers("hub"))  # made as soon as it can be
+
+    def test_the_command_line_prints_a_header_never_the_key(self):
+        run = lambda *arguments: subprocess.run([sys.executable, "-B", str(APP / "sessions.py")] + list(arguments),
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        done = run("internal-header", "hub", str(self.folder))
+        self.assertEqual((done.returncode, done.stderr, done.stdout.count("\n")), (0, "", 1))
+        name, value = done.stdout.rstrip("\n").split(": ")
+        self.assertEqual((name, self.method(value)), ("X-Omics-Internal", "internal"))
+        self.assertNotIn(self.key.read_bytes().hex(), done.stdout)
+        self.key.chmod(0o644)
+        done = run("internal-header", "hub", str(self.folder))
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("open to other accounts", done.stderr)
+        with tempfile.TemporaryDirectory() as empty:  # only the services make a key
+            self.assertEqual(run("internal-header", "hub", empty).returncode, 1)
+            self.assertEqual(os.listdir(empty), [])
+        for arguments in ((), ("internal-header",), ("internal-header", str(self.folder)), ("internal-header", "workbench"),
+                          ("internal-header", "HUB", str(self.folder)), ("header", "hub"), ("internal-header", "hub", "a", "b")):
+            done = run(*arguments)
+            self.assertEqual((done.returncode, done.stdout), (2, ""), arguments)
+            self.assertIn("internal-header hub|genome-canvas|great|alphagenome", done.stderr)
 
 
 class ServerTests(unittest.TestCase):

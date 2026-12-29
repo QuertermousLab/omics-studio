@@ -221,7 +221,7 @@ def load_sign_in():
     spec = importlib.util.spec_from_file_location("omics_canvas_sessions", str(module_path))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.Gate(folder), module
+    return module.Gate(folder, "genome-canvas"), module
 
 
 SIGN_IN, SIGN_IN_MODULE = load_sign_in()

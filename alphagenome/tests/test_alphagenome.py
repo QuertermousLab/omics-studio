@@ -61,10 +61,11 @@ FAKE_SSH = textwrap.dedent('''\
 
 
 class Atlas(BaseHTTPRequestHandler):
-    """Echoes what reached it: the path and whether Omics Studio's cookie was passed on."""
+    """Echoes what reached it: the path and whether Omics Studio's cookie or signature was passed on."""
 
     def do_GET(self):
-        body = json.dumps({"path": self.path, "cookie": self.headers.get("Cookie")}).encode()
+        body = json.dumps({"path": self.path, "cookie": self.headers.get("Cookie"),
+                           "internal": self.headers.get("X-Omics-Internal")}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -167,10 +168,12 @@ class ControlServer(unittest.TestCase):
         self.assertIsNotNone(s["startedAt"])
 
         # through the tunnel: the path stays (basePath /alphagenome), Omics Studio's cookie does not go along
-        _, body = self.get("/alphagenome/api/genes?chrom=chr1", headers={"Cookie": "omics_canvas_session=secret"})
+        _, body = self.get("/alphagenome/api/genes?chrom=chr1", headers={"Cookie": "omics_canvas_session=secret",
+                                                                               "X-Omics-Internal": "1.a"})
         echoed = json.loads(body)
         self.assertEqual(echoed["path"], "/alphagenome/api/genes?chrom=chr1")
         self.assertIsNone(echoed["cookie"])
+        self.assertIsNone(echoed["internal"])
         self.assertTrue(self.status()["recentUsers"])
 
         code, out = self.post("/alphagenome/studio-api/stop")
@@ -371,6 +374,47 @@ class NotSetUp(unittest.TestCase):
                     time.sleep(0.1)
                 self.assertEqual(s["phase"], "unknown")
                 self.assertIn("not set up", s["error"])
+            finally:
+                proc.terminate()
+                proc.wait(10)
+
+
+class SignIn(unittest.TestCase):
+    def test_calls_from_this_machine_need_a_signature(self):
+        port = free_port()
+        with tempfile.TemporaryDirectory() as tmp:
+            auth = os.path.join(tmp, "auth")
+            proc = subprocess.Popen([sys.executable, "-B", str(APP / "server.py"), "--port", str(port), "--remote", "",
+                                     "--tunnel-port", str(free_port()), "--state", tmp],
+                                    env=dict(os.environ, OMICS_CANVAS_AUTH=auth, VIZHUB_ALPHAGENOME_SSH=""),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def ask(path, data=None, headers=None):
+                request = urllib.request.Request("http://127.0.0.1:{}/alphagenome/{}".format(port, path), data=data, headers=headers or {})
+                try:
+                    with urllib.request.urlopen(request, timeout=5) as response:
+                        return response.status
+                except urllib.error.HTTPError as error:
+                    return error.code
+
+            try:
+                for _ in range(100):
+                    try:
+                        self.assertEqual(ask("health"), 200)
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                self.assertEqual(ask("studio-api/status"), 401)
+                self.assertEqual(ask("studio-api/stop", b"{}"), 401)
+                command = [sys.executable, "-B", str(APP.parent / "auth" / "sessions.py"), "internal-header"]
+                sign = lambda service: dict([subprocess.run(command + [service, auth], stdout=subprocess.PIPE, timeout=30,
+                                                            universal_newlines=True).stdout.strip().split(": ")])
+                signed = sign("alphagenome")
+                for other in ("genome-canvas", "hub", "great"):  # the server named itself: other services' do not count
+                    self.assertEqual(ask("studio-api/status", headers=sign(other)), 401)
+                    self.assertEqual(ask("studio-api/stop", b"{}", sign(other)), 401)
+                self.assertEqual(ask("studio-api/status", headers=signed), 200)
+                self.assertEqual(ask("studio-api/status", headers=dict(signed, **{"X-Forwarded-For": "10.0.0.8"})), 401)
             finally:
                 proc.terminate()
                 proc.wait(10)

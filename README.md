@@ -115,7 +115,7 @@ omics-studio/            (on THOR: /home/quanyiz/vizhub)
     web/                  page sources (TypeScript; viewer code from QuertermousLab/athena) -> static/ via `./vizhubctl build`
     venv/                 Python 3.12 environment from requirements.txt (not in git)
   state/                 registry.json (datasets), jobs.json + jobs/<id>.log, converted/, great/ (GREAT's jobs and
-                         settings), auth/ (sessions, access passwords) (not in git)
+                         settings), auth/ (sessions, access passwords, internal.key) (not in git)
   desktop/               Omics Canvas macOS app (spatial, single-cell, CRISPR; see desktop/OmicsCanvasDesktop/README.md),
                          Omics Workbench macOS app (desktop/OmicsWorkbenchDesktop/)
 ```

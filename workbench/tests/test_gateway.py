@@ -497,6 +497,43 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn("X-Remote-User", first["headers"])
         self.assertEqual(second["xff"], "10.0.0.1, 127.0.0.1")
 
+    def test_a_clients_internal_signature_is_dropped(self):
+        value = "1790000000." + "a" * 64  # the backends' calls to each other (auth/sessions.py)
+        for name in ("X-Omics-Internal", "x-omics-internal"):
+            for path in ("/", "/hub/api/jobs", "/genome-canvas/api/workspaces", "/great/x", "/workbench/x", "/auth/login", "/alphagenome/x"):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                conn.putrequest("GET", path)
+                conn.putheader(name, value)
+                conn.putheader(name, value)
+                conn.putheader("X-Kept", "yes")
+                conn.endheaders()
+                conn.getresponse().read()
+                conn.close()
+        seen = [request for name in self.backends for request in self.seen(name)]
+        self.assertEqual(len(seen), 14)
+        for request in seen:
+            self.assertEqual(request["headers"].get("X-Kept"), "yes")
+            self.assertNotIn("x-omics-internal", [name.lower() for name in request["headers"]])
+
+    def test_the_other_gateways_drop_it_too(self):
+        apache = (APP.parent / "gateway" / "apache.conf.in").read_text()
+        blocks = [block.split("</Location")[0] for block in apache.split("<Location")[1:] if not block.startswith("Module")]
+        self.assertEqual(len(blocks), 6)
+        for block in blocks:
+            self.assertIn("RequestHeader unset X-Omics-Internal\n", block)
+        import dev_gateway
+        from urllib.parse import urlsplit
+        target = urlsplit("http://127.0.0.1:{}".format(self.backends["hub"].server_address[1]))
+        dev = http.server.ThreadingHTTPServer(("127.0.0.1", 0), dev_gateway.make_handler(target, target, target, target))
+        threading.Thread(target=dev.serve_forever, args=(0.05,), daemon=True).start()
+        self.extra.append(dev)
+        conn = http.client.HTTPConnection("127.0.0.1", dev.server_address[1], timeout=10)
+        conn.request("GET", "/hub/api/jobs", headers={"x-omics-internal": "1", "X-Kept": "yes"})
+        conn.getresponse().read()
+        conn.close()
+        headers = {name.lower(): value for name, value in self.seen("hub")[0]["headers"].items()}
+        self.assertEqual((headers.get("x-kept"), headers.get("x-omics-internal")), ("yes", None))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -102,7 +102,10 @@ _workspaces = {'at': 0.0, 'list': []}
 def workspace_list():
     if time.time() - _workspaces['at'] > 30:
         try:
-            with urllib.request.urlopen(WORKSPACE_API, timeout=3) as r:
+            ask = urllib.request.Request(WORKSPACE_API)
+            for name, value in (SIGN_IN.internal_headers('genome-canvas') if SIGN_IN else {}).items():
+                ask.add_unredirected_header(name, value)  # shows Genome Canvas that the hub is asking
+            with urllib.request.urlopen(ask, timeout=3) as r:
                 _workspaces.update(at=time.time(), list=json.load(r).get('workspaces') or [])
         except Exception:
             pass  # Genome Canvas down: keep the last list
@@ -907,7 +910,7 @@ def _sign_in():
     spec = importlib.util.spec_from_file_location('omics_canvas_sessions', str(module_path))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.Gate(folder), module
+    return module.Gate(folder, 'hub'), module
 
 
 SIGN_IN, SIGN_IN_MODULE = _sign_in()
