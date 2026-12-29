@@ -69,8 +69,10 @@ models: up to 8 cell types from the WashU, IGVF13 and CZI groups together, each 
 `~/baldar/app/chrombpnet_varscore` does (log2 fold change ALT / REF of the predicted counts, JSD of the profiles,
 active allele quantile among the fold's peaks, IPS, in a peak, the significance rule). Results are in the inspector and,
 below the motif track, as tracks per cell type: the predicted ATAC (REF, ALT or ALT − REF, the view's toggle) and the
-DeepSHAP counts contribution scores of REF and ALT as base letters (**120 bp** zooms in to read them). It runs on FREYA
-with AlphaGenome (`deploy/chrombpnet_worker.py` there, started and stopped with it) and counts as use for the idle stop.
+DeepSHAP counts contribution scores of REF and ALT as base letters (**120 bp** zooms in to read them). It runs on the
+AlphaGenome server (FREYA, or CHAMPAGNE for BORDEAUX) with AlphaGenome (`deploy/chrombpnet_worker.py` there, started
+and stopped with it), in the lab's refactored ChromBPNet on its JAX engine (environment `chrombpnet-jax`, since
+2026-12-28), and counts as use for the idle stop.
 The AAQ is estimated from 5,000 peaks per fold until the full peak references are computed in the background
 (AlphaGenome's `deploy/README.md` has the details).
 

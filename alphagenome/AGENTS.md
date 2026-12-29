@@ -13,7 +13,10 @@ User documentation: [README.md](README.md). The repository rules in [../AGENTS.m
   Never rebuild its `ui/dist` without restarting its web services afterwards (`remote.sh restart-web`): a running Atlas
   serves its assets from that folder. CHAMPAGNE shares the folder.
 - **ChromBPNet** (2026-12-04): `deploy/chrombpnet_worker.py` in AlphaGenome's folder (unit `alphagenome-chrombpnet`,
-  official TensorFlow ChromBPNet in `~/miniconda3/envs/chrombpnet`, not the `chrombpnet_torch` port while it is in development: the user's word),
+  the lab's refactored ChromBPNet on its JAX engine in `~/miniconda3/envs/chrombpnet-jax` since 2026-12-28, the user's
+  decision, on FREYA and CHAMPAGNE alike: the folder is shared; the TensorFlow copies are in AlphaGenome's
+  `deploy/backup-2026-12-28-tensorflow/`; CHAMPAGNE's `hosts/cvmed-champagne.env` keeps it on GPU 0 with a 4 GB cap
+  and no background references, GPU 1 being root's dicom_flow's),
   started and stopped with the Atlas; `remote.sh` counts it among AlphaGenome's own services (its polls of the proxy
   are not a user). Its background peak references pause while AlphaGenome's worker on that GPU is busy, and wait
   while a batch run holds a cell lock: the user had all full references computed by two transient units on FREYA,
