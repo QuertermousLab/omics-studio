@@ -40,6 +40,9 @@ own detailed guide, [genome-canvas/AGENTS.md](genome-canvas/AGENTS.md) (GREAT: [
   with a second signed for that backend for another's own call, which nothing limits (`auth/sessions.py`; until 2026-12-28
   the address alone was enough, so every local user was signed in). Never let a client's bytes reach a backend unparsed
   (two such holes were closed on 2026-12-16/17).
+  Port 8892 is Omics Studio's alone since 2026-12-28 (the user's choice): THOR's JupyterLab is no longer behind the
+  gateway (`VIZHUB_JUPYTER_PORT` empty); it listens on 127.0.0.1:8891 by its own `~/.jupyter/jupyter_lab_config.py` and
+  the user reaches it by SSH port forwarding. Never route it through the gateway again without the user's word.
   The WebSocket tunnel (`tunnel`) is for the JupyterLab catch-all route only, only for a GET with `Upgrade: websocket`
   and no Content-Length / Transfer-Encoding, and relays bytes only after JupyterLab answered 101 (any other answer is
   relayed as one response, then closed); never tunnel another route. Open point: `apache.conf.in`'s Jupyter WebSocket

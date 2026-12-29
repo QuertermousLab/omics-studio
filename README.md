@@ -54,7 +54,7 @@ from the admin page ([auth/README.md](auth/README.md)); "keep me signed in" last
 | `/auth/` · `/admin/` | Sign-in page · admin page (access passwords, sessions, sign-in, GREAT, servers and Workbench settings, logs) | `auth/server.py` (127.0.0.1:8895) |
 | `/workbench/` | Omics Workbench: downloads, bulk and single-cell pipelines, jobs | `workbench/server.py` (127.0.0.1:8896) |
 | `/alphagenome/` | AlphaGenome: start / stop page (`studio/`), AlphaGenome Atlas while it runs | `alphagenome/server.py` (127.0.0.1:8897; SSH tunnel to FREYA) |
-| `/lab` and everything else | JupyterLab (its own sign-in) | `jupyter-lab.service` (127.0.0.1:8891) |
+| `/lab` and everything else | JupyterLab (its own sign-in), only where `VIZHUB_JUPYTER_PORT` is set; THOR's is no longer here (2026-12-28) | `jupyter-lab.service` |
 
 Viewer links take `?s=<slide>&assay=<assay>&gene=<gene>`; the explorer takes `?t=<target>&g=<gene>`.
 
